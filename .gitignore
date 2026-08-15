@@ -1,0 +1,27 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+
+# Environments
+.venv/
+env/
+venv/
+ENV/
+
+# Model Caches & Large Weights
+.cache/
+~/.cache/
+
+# Classification Reports & Temp Outputs in test directories
+test_images/classification_report_*
+*.csv
+*.html
+*.json
+!categories_config.json
+
+# OS files
+.DS_Store
+Thumbs.db

@@ -1,0 +1,1477 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+High-Performance Batch Image & Person Face Classifier (高性能批量图片与人物识别分类器)
+Features:
+- Chinese-CLIP Scene & Semantic Classification (风景, 美食, 文档, 建筑, 男女等)
+- FaceNet (MTCNN + InceptionResnetV1) Face Detection & 512-dim Embedding Extraction
+- Automatic Unsupervised Face Clustering (DBSCAN / Agglomerative with Cosine Distance)
+- Dedicated Person Manifest & ID Numbering (Person_001, Person_002, ...)
+- Multi-person photo association (合影中同时识别多个人物)
+- Standalone Person Interactive Web Gallery (Apple Photos style, avatar cards & renaming)
+- Export to Excel-compatible CSV, JSON, and interactive HTML
+- Zero file moving/copying (read-only scan)
+"""
+
+import argparse
+import base64
+import io
+import json
+import os
+import sys
+import time
+from collections import defaultdict
+from datetime import datetime
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
+import numpy as np
+import pandas as pd
+from PIL import Image, ImageOps
+from rich import box
+from rich.console import Console
+from rich.panel import Panel
+from rich.progress import (
+    BarColumn,
+    MofNCompleteColumn,
+    Progress,
+    SpinnerColumn,
+    TaskProgressColumn,
+    TextColumn,
+    TimeElapsedColumn,
+    TimeRemainingColumn,
+)
+from rich.table import Table
+from sklearn.cluster import AgglomerativeClustering, DBSCAN
+import torch
+from torch.utils.data import DataLoader, Dataset
+
+# iPhone HEIC 格式支持
+try:
+    import pillow_heif
+    pillow_heif.register_heif_opener()
+except ImportError:
+    pass
+
+import cn_clip.clip as clip
+
+# FaceNet 人脸识别模块
+try:
+    from facenet_pytorch import MTCNN, InceptionResnetV1
+    FACENET_AVAILABLE = True
+except ImportError:
+    FACENET_AVAILABLE = False
+
+console = Console()
+
+SUPPORTED_EXTENSIONS = {
+    ".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tiff", ".tif", ".heic", ".heif", ".gif"
+}
+
+# ==========================================
+# 默认场景分类 Prompt 模版
+# ==========================================
+DEFAULT_CATEGORY_PROMPTS: Dict[str, List[str]] = {
+    "女生": [
+        "一张年轻女生的单人照片",
+        "女性肖像特写",
+        "漂亮的年轻女孩写真",
+        "女士自拍照",
+        "单人美女照片"
+    ],
+    "男生": [
+        "一张年轻男生的单人照片",
+        "男性肖像特写",
+        "帅气的年轻男孩写真",
+        "男士自拍照",
+        "单人帅哥照片"
+    ],
+    "多人合影": [
+        "多个人一起合影",
+        "一群人的合照",
+        "家庭聚会合影",
+        "团队或朋友聚会照片",
+        "多人排排站合照"
+    ],
+    "自然风景": [
+        "美丽的自然风光与风景",
+        "高山森林河流湖泊大海",
+        "蓝天白云日落晚霞",
+        "大自然景色",
+        "开阔的自然风光大片"
+    ],
+    "城市建筑": [
+        "繁华的城市街道与摩天大楼",
+        "现代城市建筑街景与夜景",
+        "房屋建筑外观与街道",
+        "室内房间设计与装潢"
+    ],
+    "美食饮品": [
+        "美味诱人的食物料理与菜肴",
+        "餐桌上的餐点特写",
+        "甜点蛋糕面包与美食小吃",
+        "咖啡奶茶与饮品特写"
+    ],
+    "宠物动物": [
+        "可爱的猫咪或小狗",
+        "宠物猫狗特写照片",
+        "野生动物或鸟类",
+        "可爱的动物萌宠"
+    ],
+    "植物花卉": [
+        "盛开的鲜花与花朵特写",
+        "绿植盆栽与花草植物",
+        "树木枝叶与植物细节"
+    ],
+    "动漫插画": [
+        "二次元动漫插画与手绘",
+        "卡通角色绘画",
+        "游戏原画与CG画面",
+        "数码插画作品"
+    ],
+    "文档截图": [
+        "手机屏幕截图",
+        "电脑网页截图或聊天记录",
+        "带有大量文字的纸质文档表格或PPT",
+        "发票账单文字截屏"
+    ],
+    "车辆交通": [
+        "汽车跑车轿车摩托车",
+        "道路上的车辆特写",
+        "交通工具外观照片"
+    ]
+}
+
+PEOPLE_SCENERY_PROMPTS: Dict[str, List[str]] = {
+    "人物": ["人物肖像照片", "男士或女士的照片", "单人自拍或合影", "人类面孔特写"],
+    "风景": ["自然风光或城市风景", "山水天空森林景色", "城市建筑与街道风光"],
+    "其他": ["静物特写", "文档截图", "生活杂物", "抽象背景"]
+}
+
+
+# ==========================================
+# 图像数据集加载器
+# ==========================================
+class FastImageDataset(Dataset):
+    def __init__(self, image_paths: List[Path], transform):
+        self.image_paths = image_paths
+        self.transform = transform
+
+    def __len__(self):
+        return len(self.image_paths)
+
+    def __getitem__(self, idx: int) -> Tuple[Optional[torch.Tensor], str, float, int, int, str]:
+        path = self.image_paths[idx]
+        file_size_kb = round(path.stat().st_size / 1024, 2)
+        width, height = 0, 0
+        try:
+            with Image.open(path) as img:
+                img = ImageOps.exif_transpose(img)
+                width, height = img.size
+                img_rgb = img.convert("RGB")
+                tensor = self.transform(img_rgb) if self.transform else None
+                return tensor, str(path), file_size_kb, width, height, ""
+        except Exception as e:
+            return None, str(path), file_size_kb, width, height, str(e)
+
+
+def safe_collate_fn(batch):
+    valid_batch = [item for item in batch if item[0] is not None]
+    failed_batch = [item for item in batch if item[0] is None]
+
+    if valid_batch:
+        tensors = torch.stack([item[0] for item in valid_batch])
+        paths = [item[1] for item in valid_batch]
+        sizes = [item[2] for item in valid_batch]
+        widths = [item[3] for item in valid_batch]
+        heights = [item[4] for item in valid_batch]
+        errors = [item[5] for item in valid_batch]
+    else:
+        tensors = None
+        paths, sizes, widths, heights, errors = [], [], [], [], []
+
+    return tensors, paths, sizes, widths, heights, errors, failed_batch
+
+
+# ==========================================
+# 场景分类器引擎 (Chinese-CLIP)
+# ==========================================
+class FastImageClassifier:
+    def __init__(self, model_name: str = "ViT-B-16", device: str = "auto", use_fp16: bool = True):
+        if device == "auto":
+            if torch.backends.mps.is_available():
+                self.device = "mps"
+            elif torch.cuda.is_available():
+                self.device = "cuda"
+            else:
+                self.device = "cpu"
+        else:
+            self.device = device
+
+        self.use_fp16 = use_fp16 and (self.device in ["cuda", "mps"])
+        cache_dir = os.path.expanduser("~/.cache/chinese_clip")
+        os.makedirs(cache_dir, exist_ok=True)
+
+        console.print(
+            f"[bold green]✓[/bold green] 场景分类模型 [cyan]{model_name}[/cyan] | 设备: [bold yellow]{self.device.upper()}[/bold yellow] | FP16: [magenta]{self.use_fp16}[/magenta]"
+        )
+
+        self.model, self.preprocess = clip.load_from_name(
+            model_name,
+            device=self.device,
+            download_root=cache_dir
+        )
+        self.model.eval()
+        self.category_names: List[str] = []
+        self.text_features: Optional[torch.Tensor] = None
+
+    def setup_categories(self, category_prompts: Dict[str, List[str]]):
+        self.category_names = list(category_prompts.keys())
+        category_embeddings = []
+
+        with torch.no_grad():
+            for cat_name, prompts in category_prompts.items():
+                tokens = clip.tokenize(prompts).to(self.device)
+                features = self.model.encode_text(tokens)
+                features = features / features.norm(dim=-1, keepdim=True)
+                mean_feature = features.mean(dim=0, keepdim=True)
+                mean_feature = mean_feature / mean_feature.norm(dim=-1, keepdim=True)
+                category_embeddings.append(mean_feature)
+
+            self.text_features = torch.cat(category_embeddings, dim=0)
+            if self.use_fp16:
+                self.text_features = self.text_features.half()
+
+    @torch.no_grad()
+    def classify_batch(self, image_tensors: torch.Tensor, top_k: int = 3, threshold: float = 0.20) -> List[Dict]:
+        image_tensors = image_tensors.to(self.device)
+        if self.use_fp16:
+            image_tensors = image_tensors.half()
+
+        image_features = self.model.encode_image(image_tensors)
+        image_features = image_features / image_features.norm(dim=-1, keepdim=True)
+
+        if self.use_fp16:
+            image_features = image_features.half()
+
+        logit_scale = self.model.logit_scale.exp().item() if hasattr(self.model, "logit_scale") else 100.0
+        similarity = (image_features @ self.text_features.T) * logit_scale
+        probs = torch.softmax(similarity, dim=-1)
+
+        batch_results = []
+        actual_k = min(top_k, len(self.category_names))
+        top_probs, top_indices = torch.topk(probs, k=actual_k, dim=-1)
+
+        top_probs = top_probs.cpu().float().numpy()
+        top_indices = top_indices.cpu().numpy()
+
+        for i in range(len(image_tensors)):
+            primary_idx = top_indices[i][0]
+            primary_prob = float(top_probs[i][0])
+            primary_cat = self.category_names[primary_idx]
+            effective_category = f"未分类({primary_cat}?)" if primary_prob < threshold else primary_cat
+
+            preds = []
+            for rank in range(actual_k):
+                preds.append({
+                    "rank": rank + 1,
+                    "category": self.category_names[top_indices[i][rank]],
+                    "confidence": round(float(top_probs[i][rank]), 4)
+                })
+
+            batch_results.append({
+                "primary_category": effective_category,
+                "raw_top1_category": primary_cat,
+                "confidence": round(primary_prob, 4),
+                "predictions": preds
+            })
+
+        return batch_results
+
+
+# ==========================================
+# 人脸检测、特征提取与自动聚类引擎 (Face Clustering)
+# ==========================================
+class FaceClusterManager:
+    def __init__(self, device: str = "auto", distance_threshold: float = 0.40):
+        if not FACENET_AVAILABLE:
+            raise ImportError("请先安装 facenet-pytorch: uv pip install facenet-pytorch")
+
+        if device == "auto":
+            self.embed_device = "mps" if torch.backends.mps.is_available() else ("cuda" if torch.cuda.is_available() else "cpu")
+        else:
+            self.embed_device = device
+
+        # MTCNN 在 CPU 上运行避开 MPS 尺寸插值 bug，速度极快
+        self.mtcnn = MTCNN(keep_all=True, min_face_size=40, thresholds=[0.6, 0.7, 0.7], device="cpu")
+        self.facenet = InceptionResnetV1(pretrained="vggface2").eval().to(self.embed_device)
+        self.distance_threshold = distance_threshold  # 余弦距离阈值，0.40 对应余弦相似度 0.60
+
+        console.print(
+            f"[bold green]✓[/bold green] 人脸识别与聚类引擎已就绪 | 特征网络设备: [bold yellow]{self.embed_device.upper()}[/bold yellow] | 距离阈值: [magenta]{self.distance_threshold}[/magenta]"
+        )
+
+    def extract_faces_from_image(self, img_path: str) -> List[Dict]:
+        """从单张图片检测所有人脸并提取 512 维特征向量及缩略头像"""
+        results = []
+        try:
+            with Image.open(img_path) as raw_img:
+                img = ImageOps.exif_transpose(raw_img).convert("RGB")
+                boxes, probs = self.mtcnn.detect(img)
+                if boxes is None or len(boxes) == 0:
+                    return []
+
+                # 裁剪所有人脸区域并缩放为 160x160
+                face_tensors = []
+                valid_boxes = []
+                valid_probs = []
+                thumbnails = []
+
+                for box, prob in zip(boxes, probs):
+                    if prob < 0.85:  # 过滤低置信度噪点
+                        continue
+                    x1, y1, x2, y2 = [int(coord) for coord in box]
+                    # 边界保护与外扩
+                    w, h = img.size
+                    pad_w = int((x2 - x1) * 0.15)
+                    pad_h = int((y2 - y1) * 0.15)
+                    x1 = max(0, x1 - pad_w)
+                    y1 = max(0, y1 - pad_h)
+                    x2 = min(w, x2 + pad_w)
+                    y2 = min(h, y2 + pad_h)
+
+                    if x2 - x1 < 20 or y2 - y1 < 20:
+                        continue
+
+                    face_crop = img.crop((x1, y1, x2, y2)).resize((160, 160), Image.Resampling.BILINEAR)
+
+                    # 生成 Base64 头像缩略图（用于 HTML 交互展示）
+                    buf = io.BytesIO()
+                    face_crop.resize((96, 96)).save(buf, format="JPEG", quality=85)
+                    thumb_b64 = "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode("utf-8")
+
+                    # 转 Tensor 并标准化
+                    face_np = np.float32(face_crop)
+                    face_t = torch.from_numpy(face_np).permute(2, 0, 1)
+                    face_t = (face_t - 127.5) / 128.0
+
+                    face_tensors.append(face_t)
+                    valid_boxes.append([x1, y1, x2, y2])
+                    valid_probs.append(float(prob))
+                    thumbnails.append(thumb_b64)
+
+                if not face_tensors:
+                    return []
+
+                batch_tensors = torch.stack(face_tensors).to(self.embed_device)
+                with torch.no_grad():
+                    embeddings = self.facenet(batch_tensors)
+                    # L2 归一化
+                    embeddings = embeddings / embeddings.norm(dim=-1, keepdim=True)
+                    embeddings_np = embeddings.cpu().numpy()
+
+                for i in range(len(face_tensors)):
+                    results.append({
+                        "image_path": img_path,
+                        "box": valid_boxes[i],
+                        "prob": valid_probs[i],
+                        "embedding": embeddings_np[i],
+                        "thumbnail_b64": thumbnails[i]
+                    })
+        except Exception as e:
+            pass
+
+        return results
+
+    def cluster_faces(self, all_detected_faces: List[Dict]) -> Tuple[Dict[str, Dict], Dict[str, List[str]]]:
+        """
+        基于余弦距离对所有人脸向量执行层次聚类 (AgglomerativeClustering)，
+        并按出现频次降序生成标准编号：Person_001, Person_002, ...
+        """
+        if not all_detected_faces:
+            return {}, {}
+
+        console.print(f"[dim]正在对提取到的 {len(all_detected_faces)} 张人脸特征向量执行聚类分析...[/dim]")
+
+        embeddings = np.array([f["embedding"] for f in all_detected_faces])
+
+        # 使用余弦距离层次聚类 (Average Linkage)
+        clustering = AgglomerativeClustering(
+            n_clusters=None,
+            metric="cosine",
+            linkage="average",
+            distance_threshold=self.distance_threshold
+        )
+        labels = clustering.fit_predict(embeddings)
+
+        # 统计每个簇包含的人脸
+        clusters = defaultdict(list)
+        for idx, label in enumerate(labels):
+            clusters[label].append(all_detected_faces[idx])
+
+        # 按簇内照片出现频次（去重后的照片数量）降序排列
+        sorted_clusters = sorted(
+            clusters.items(),
+            key=lambda item: len(set(f["image_path"] for f in item[1])),
+            reverse=True
+        )
+
+        person_manifest: Dict[str, Dict] = {}
+        photo_to_persons: Dict[str, List[str]] = defaultdict(list)
+
+        for person_idx, (_, face_list) in enumerate(sorted_clusters, start=1):
+            person_id = f"Person_{person_idx:03d}"
+            unique_photos = sorted(list(set(f["image_path"] for f in face_list)))
+
+            # 选取置信度最高的人脸作为代表头像
+            best_face = max(face_list, key=lambda x: x["prob"])
+
+            person_manifest[person_id] = {
+                "person_id": person_id,
+                "display_name": person_id,
+                "photo_count": len(unique_photos),
+                "total_face_detections": len(face_list),
+                "avatar_b64": best_face["thumbnail_b64"],
+                "photos": unique_photos,
+                "representative_photo": best_face["image_path"]
+            }
+
+            for p in unique_photos:
+                photo_to_persons[p].append(person_id)
+
+        console.print(f"[bold green]✓[/bold green] 人脸聚类完成，共识别出 [bold cyan]{len(person_manifest)}[/bold cyan] 个独立人物编号")
+        return person_manifest, photo_to_persons
+
+
+# ==========================================
+# 独立人物报表生成器 (Person Manifest Exporter)
+# ==========================================
+class PersonReportGenerator:
+    @staticmethod
+    def export_person_csv(person_manifest: Dict[str, Dict], photo_to_persons: Dict[str, List[str]], base_path: Path):
+        """导出人物汇总清单与照片人物映射清单 CSV"""
+        # 1. 人物维度清单
+        person_rows = []
+        for pid, data in person_manifest.items():
+            person_rows.append({
+                "人物编号": data["person_id"],
+                "默认显示名称": data["display_name"],
+                "出现照片总数": data["photo_count"],
+                "人脸检测总次数": data["total_face_detections"],
+                "代表照片路径": data["representative_photo"],
+                "包含该人物的所有照片列表": "; ".join([Path(p).name for p in data["photos"]])
+            })
+        df_persons = pd.DataFrame(person_rows)
+        p_path = base_path.with_name(base_path.stem + "_person_summary.csv")
+        df_persons.to_csv(p_path, index=False, encoding="utf-8-sig")
+        console.print(f"[bold green]✓[/bold green] 人物维度汇总清单: [cyan]{p_path}[/cyan]")
+
+        # 2. 照片维度人物映射清单
+        photo_rows = []
+        for photo_p, pids in photo_to_persons.items():
+            photo_rows.append({
+                "文件名": Path(photo_p).name,
+                "包含人物编号": ", ".join(pids),
+                "人物数量": len(pids),
+                "照片绝对路径": photo_p
+            })
+        df_photos = pd.DataFrame(photo_rows)
+        map_path = base_path.with_name(base_path.stem + "_photo_person_mapping.csv")
+        df_photos.to_csv(map_path, index=False, encoding="utf-8-sig")
+        console.print(f"[bold green]✓[/bold green] 照片-人物关联清单: [cyan]{map_path}[/cyan]")
+
+    @staticmethod
+    def export_person_json(person_manifest: Dict[str, Dict], photo_to_persons: Dict[str, List[str]], base_path: Path):
+        """导出结构化人物分类 JSON"""
+        json_path = base_path.with_name(base_path.stem + "_person_manifest.json")
+        payload = {
+            "metadata": {
+                "generated_at": datetime.now().isoformat(),
+                "total_unique_persons": len(person_manifest),
+                "total_photos_with_faces": len(photo_to_persons)
+            },
+            "persons": person_manifest,
+            "photo_to_persons": photo_to_persons
+        }
+        with open(json_path, "w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False, indent=2)
+        console.print(f"[bold green]✓[/bold green] 独立人物 JSON 清单: [cyan]{json_path}[/cyan]")
+
+    @staticmethod
+    def export_person_html(person_manifest: Dict[str, Dict], photo_to_persons: Dict[str, List[str]], base_path: Path):
+        """生成专属人物相册可视化网页报告 (类似 Apple Photos 人物相册)"""
+        html_path = base_path.with_name(base_path.stem + "_person_gallery.html")
+        persons_json = json.dumps(list(person_manifest.values()), ensure_ascii=False)
+
+        html_content = f"""<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>专属人物相册与聚类清单 (Person Album Gallery)</title>
+    <style>
+        :root {{
+            --bg-color: #0b0f19;
+            --card-bg: #151d30;
+            --card-border: #24324f;
+            --accent: #38bdf8;
+            --text-main: #f8fafc;
+            --text-muted: #94a3b8;
+        }}
+        * {{ box-sizing: border-box; margin: 0; padding: 0; }}
+        body {{
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+            background: var(--bg-color);
+            color: var(--text-main);
+            padding: 24px;
+        }}
+        header {{
+            margin-bottom: 24px;
+            padding-bottom: 16px;
+            border-bottom: 1px solid var(--card-border);
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            flex-wrap: wrap;
+            gap: 12px;
+        }}
+        h1 {{ font-size: 24px; font-weight: 700; color: #fff; }}
+        .header-btn {{
+            background: var(--accent);
+            color: #000;
+            border: none;
+            padding: 8px 16px;
+            border-radius: 8px;
+            font-weight: 600;
+            cursor: pointer;
+            font-size: 13px;
+        }}
+
+        /* 人物头像网格 */
+        .section-title {{ font-size: 16px; margin-bottom: 14px; color: var(--text-muted); }}
+        .person-avatars-grid {{
+            display: grid;
+            grid-template-columns: repeat(auto-fill, minmax(130px, 1fr));
+            gap: 16px;
+            margin-bottom: 32px;
+        }}
+        .avatar-card {{
+            background: var(--card-bg);
+            border: 2px solid var(--card-border);
+            border-radius: 16px;
+            padding: 14px 10px;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            cursor: pointer;
+            transition: all 0.2s;
+            position: relative;
+        }}
+        .avatar-card:hover {{
+            border-color: var(--accent);
+            transform: translateY(-2px);
+        }}
+        .avatar-card.active {{
+            border-color: var(--accent);
+            background: #1e293b;
+            box-shadow: 0 0 15px rgba(56, 189, 248, 0.25);
+        }}
+        .avatar-img {{
+            width: 72px;
+            height: 72px;
+            border-radius: 50%;
+            object-fit: cover;
+            border: 2px solid var(--card-border);
+            margin-bottom: 10px;
+        }}
+        .person-id {{
+            font-size: 14px;
+            font-weight: 600;
+            color: #fff;
+            margin-bottom: 4px;
+            text-align: center;
+        }}
+        .person-count {{
+            font-size: 12px;
+            color: var(--accent);
+            background: rgba(56, 189, 248, 0.1);
+            padding: 2px 8px;
+            border-radius: 12px;
+        }}
+        .rename-input {{
+            width: 100%;
+            background: #0f172a;
+            border: 1px solid var(--accent);
+            color: #fff;
+            font-size: 12px;
+            padding: 2px 4px;
+            border-radius: 4px;
+            text-align: center;
+            display: none;
+        }}
+
+        /* 照片画廊 */
+        .gallery-header {{
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            margin-bottom: 16px;
+            border-top: 1px solid var(--card-border);
+            padding-top: 20px;
+        }}
+        .gallery-grid {{
+            display: grid;
+            grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+            gap: 14px;
+        }}
+        .photo-card {{
+            background: var(--card-bg);
+            border: 1px solid var(--card-border);
+            border-radius: 10px;
+            overflow: hidden;
+        }}
+        .photo-img-wrap {{
+            width: 100%;
+            height: 180px;
+            background: #000;
+        }}
+        .photo-img-wrap img {{
+            width: 100%;
+            height: 100%;
+            object-fit: cover;
+        }}
+        .photo-footer {{
+            padding: 10px;
+            font-size: 12px;
+            color: var(--text-muted);
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+        }}
+    </style>
+</head>
+<body>
+    <header>
+        <div>
+            <h1>👥 专属人物相册分类清单</h1>
+            <p style="color: var(--text-muted); font-size: 13px; margin-top: 4px;">
+                共识别出 {len(person_manifest)} 个独立人物 · 双击人物名称可直接在网页上改名并导出映射
+            </p>
+        </div>
+        <button class="header-btn" onclick="exportRenamedMap()">💾 导出人物重命名映射表</button>
+    </header>
+
+    <div class="section-title">选择人物卡片查看其所有照片：</div>
+    <div class="person-avatars-grid" id="avatarsGrid"></div>
+
+    <div class="gallery-header">
+        <h2 id="currentPersonTitle" style="font-size: 18px;">正在浏览人物照片</h2>
+        <span id="currentPhotoCount" style="color: var(--text-muted); font-size: 13px;"></span>
+    </div>
+    <div class="gallery-grid" id="galleryGrid"></div>
+
+    <script>
+        const persons = {persons_json};
+        let selectedPersonId = persons.length > 0 ? persons[0].person_id : null;
+        const nameOverrides = {{}};
+
+        const avatarsGrid = document.getElementById("avatarsGrid");
+        const galleryGrid = document.getElementById("galleryGrid");
+        const titleElem = document.getElementById("currentPersonTitle");
+        const countElem = document.getElementById("currentPhotoCount");
+
+        function renderAvatars() {{
+            avatarsGrid.innerHTML = persons.map(p => {{
+                const dispName = nameOverrides[p.person_id] || p.display_name;
+                const isActive = p.person_id === selectedPersonId ? "active" : "";
+                return `
+                    <div class="avatar-card ${{isActive}}" onclick="selectPerson('${{p.person_id}}')" ondblclick="startRename(event, '${{p.person_id}}')">
+                        <img class="avatar-img" src="${{p.avatar_b64}}" alt="${{p.person_id}}">
+                        <span class="person-id" id="name-${{p.person_id}}">${{dispName}}</span>
+                        <input class="rename-input" id="input-${{p.person_id}}" value="${{dispName}}" onblur="finishRename('${{p.person_id}}')" onkeydown="if(event.key==='Enter') this.blur();">
+                        <span class="person-count">${{p.photo_count}} 张</span>
+                    </div>
+                `;
+            }}).join("");
+        }}
+
+        window.selectPerson = function(pid) {{
+            selectedPersonId = pid;
+            renderAvatars();
+            renderGallery();
+        }};
+
+        window.startRename = function(event, pid) {{
+            event.stopPropagation();
+            const span = document.getElementById("name-" + pid);
+            const input = document.getElementById("input-" + pid);
+            span.style.display = "none";
+            input.style.display = "block";
+            input.focus();
+            input.select();
+        }};
+
+        window.finishRename = function(pid) {{
+            const span = document.getElementById("name-" + pid);
+            const input = document.getElementById("input-" + pid);
+            const val = input.value.trim();
+            if (val) {{
+                nameOverrides[pid] = val;
+            }}
+            input.style.display = "none";
+            span.style.display = "block";
+            renderAvatars();
+            renderGallery();
+        }};
+
+        function renderGallery() {{
+            const person = persons.find(p => p.person_id === selectedPersonId);
+            if (!person) return;
+
+            const dispName = nameOverrides[person.person_id] || person.display_name;
+            titleElem.textContent = `人物: ${{dispName}} (${{person.person_id}})`;
+            countElem.textContent = `共 ${{person.photos.length}} 张照片`;
+
+            galleryGrid.innerHTML = person.photos.map(photoPath => {{
+                const filename = photoPath.split("/").pop();
+                const fileUrl = "file://" + encodeURI(photoPath);
+                return `
+                    <div class="photo-card">
+                        <div class="photo-img-wrap">
+                            <img src="${{fileUrl}}" loading="lazy" alt="${{filename}}">
+                        </div>
+                        <div class="photo-footer" title="${{photoPath}}">${{filename}}</div>
+                    </div>
+                `;
+            }}).join("");
+        }}
+
+        window.exportRenamedMap = function() {{
+            const mapping = {{}};
+            persons.forEach(p => {{
+                mapping[p.person_id] = nameOverrides[p.person_id] || p.display_name;
+            }});
+            const blob = new Blob([JSON.stringify(mapping, null, 2)], {{ type: "application/json" }});
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement("a");
+            a.href = url;
+            a.download = "person_names_mapping.json";
+            a.click();
+        }};
+
+        renderAvatars();
+        renderGallery();
+    </script>
+</body>
+</html>"""
+        with open(html_path, "w", encoding="utf-8") as f:
+            f.write(html_content)
+        console.print(f"[bold green]✓[/bold green] 专属独立人物画廊网页已生成: [cyan]{html_path}[/cyan]")
+
+
+# ==========================================
+# 综合报表导出 (通用场景 CSV/JSON/HTML)
+# ==========================================
+class ReportGenerator:
+    @staticmethod
+    def export_csv(records: List[Dict], output_path: Path):
+        rows = []
+        for r in records:
+            preds = r.get("predictions", [])
+            row = {
+                "文件名": r["filename"],
+                "主要分类": r["primary_category"],
+                "最高置信度": f"{r['confidence'] * 100:.1f}%",
+                "包含具体人物": ", ".join(r.get("persons_present", [])) if r.get("persons_present") else "无/未检测",
+                "Top2分类": preds[1]["category"] if len(preds) > 1 else "",
+                "Top2置信度": f"{preds[1]['confidence'] * 100:.1f}%" if len(preds) > 1 else "",
+                "Top3分类": preds[2]["category"] if len(preds) > 2 else "",
+                "Top3置信度": f"{preds[2]['confidence'] * 100:.1f}%" if len(preds) > 2 else "",
+                "所有候选标签": "; ".join([f"{p['category']}({p['confidence']*100:.0f}%)" for p in preds]),
+                "相对路径": r["relative_path"],
+                "绝对路径": r["absolute_path"],
+                "文件大小(KB)": r["file_size_kb"],
+                "分辨率": f"{r['width']}x{r['height']}" if r["width"] > 0 else "未知",
+                "状态": r["status"]
+            }
+            rows.append(row)
+
+        df = pd.DataFrame(rows)
+        df.to_csv(output_path, index=False, encoding="utf-8-sig")
+        console.print(f"[bold green]✓[/bold green] 综合场景 CSV 清单: [cyan]{output_path}[/cyan]")
+
+    @staticmethod
+    def export_json(records: List[Dict], stats: Dict, output_path: Path):
+        payload = {
+            "metadata": {
+                "generated_at": datetime.now().isoformat(),
+                "statistics": stats
+            },
+            "records": records
+        }
+        with open(output_path, "w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False, indent=2)
+        console.print(f"[bold green]✓[/bold green] 综合场景 JSON 清单: [cyan]{output_path}[/cyan]")
+
+    @staticmethod
+    def export_html(records: List[Dict], stats: Dict, output_path: Path):
+        category_counts = stats.get("category_distribution", {})
+        sorted_categories = sorted(category_counts.items(), key=lambda x: x[1], reverse=True)
+        json_data = json.dumps(records, ensure_ascii=False)
+        categories_json = json.dumps([cat for cat, _ in sorted_categories], ensure_ascii=False)
+
+        html_content = f"""<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>批量图片分类识别清单 - 综合报告</title>
+    <style>
+        :root {{
+            --bg-color: #0f172a;
+            --card-bg: #1e293b;
+            --card-border: #334155;
+            --text-main: #f8fafc;
+            --text-muted: #94a3b8;
+            --accent: #38bdf8;
+            --badge-bg: #0369a1;
+            --tag-bg: #334155;
+            --person-tag: #059669;
+        }}
+        * {{ box-sizing: border-box; margin: 0; padding: 0; }}
+        body {{
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+            background-color: var(--bg-color);
+            color: var(--text-main);
+            padding: 24px;
+            line-height: 1.5;
+        }}
+        header {{
+            margin-bottom: 24px;
+            padding-bottom: 16px;
+            border-bottom: 1px solid var(--card-border);
+        }}
+        h1 {{ font-size: 24px; font-weight: 700; color: #fff; margin-bottom: 8px; }}
+        .meta-bar {{
+            display: flex;
+            flex-wrap: wrap;
+            gap: 16px;
+            color: var(--text-muted);
+            font-size: 14px;
+        }}
+        .stat-badge {{
+            background: #1e293b;
+            padding: 4px 12px;
+            border-radius: 6px;
+            border: 1px solid var(--card-border);
+        }}
+        .stat-badge b {{ color: var(--accent); }}
+
+        .controls {{
+            display: flex;
+            flex-wrap: wrap;
+            gap: 12px;
+            align-items: center;
+            margin-bottom: 20px;
+        }}
+        .search-box {{
+            flex: 1;
+            min-width: 240px;
+            background: var(--card-bg);
+            border: 1px solid var(--card-border);
+            color: #fff;
+            padding: 8px 14px;
+            border-radius: 8px;
+            font-size: 14px;
+            outline: none;
+        }}
+        .search-box:focus {{ border-color: var(--accent); }}
+        
+        .cat-tabs {{
+            display: flex;
+            flex-wrap: wrap;
+            gap: 8px;
+        }}
+        .tab-btn {{
+            background: var(--card-bg);
+            border: 1px solid var(--card-border);
+            color: var(--text-muted);
+            padding: 6px 14px;
+            border-radius: 20px;
+            font-size: 13px;
+            cursor: pointer;
+            transition: all 0.2s;
+        }}
+        .tab-btn:hover {{ color: #fff; border-color: var(--accent); }}
+        .tab-btn.active {{
+            background: var(--badge-bg);
+            color: #fff;
+            border-color: var(--accent);
+            font-weight: 600;
+        }}
+
+        .category-summary {{
+            display: grid;
+            grid-template-columns: repeat(auto-fill, minmax(140px, 1fr));
+            gap: 10px;
+            margin-bottom: 24px;
+        }}
+        .summary-pill {{
+            background: var(--card-bg);
+            border: 1px solid var(--card-border);
+            padding: 10px 12px;
+            border-radius: 8px;
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            cursor: pointer;
+        }}
+        .summary-pill:hover {{ border-color: var(--accent); }}
+        .summary-pill .name {{ font-size: 13px; color: var(--text-main); }}
+        .summary-pill .count {{ font-size: 15px; font-weight: 700; color: var(--accent); }}
+
+        .gallery-grid {{
+            display: grid;
+            grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
+            gap: 16px;
+        }}
+        .card {{
+            background: var(--card-bg);
+            border: 1px solid var(--card-border);
+            border-radius: 10px;
+            overflow: hidden;
+            display: flex;
+            flex-direction: column;
+            transition: transform 0.15s, border-color 0.15s;
+        }}
+        .card:hover {{
+            transform: translateY(-2px);
+            border-color: var(--accent);
+        }}
+        .img-container {{
+            width: 100%;
+            height: 200px;
+            background: #090d16;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            overflow: hidden;
+            position: relative;
+        }}
+        .img-container img {{
+            width: 100%;
+            height: 100%;
+            object-fit: cover;
+        }}
+        .card-badge {{
+            position: absolute;
+            top: 8px;
+            right: 8px;
+            background: rgba(15, 23, 42, 0.85);
+            backdrop-filter: blur(4px);
+            border: 1px solid var(--accent);
+            color: #fff;
+            padding: 3px 8px;
+            border-radius: 6px;
+            font-size: 12px;
+            font-weight: 600;
+        }}
+        .card-body {{
+            padding: 12px;
+            display: flex;
+            flex-direction: column;
+            gap: 8px;
+            flex: 1;
+        }}
+        .card-title {{
+            font-size: 13px;
+            font-weight: 600;
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            color: #f1f5f9;
+        }}
+        .card-tags {{
+            display: flex;
+            flex-wrap: wrap;
+            gap: 4px;
+        }}
+        .tag {{
+            font-size: 11px;
+            background: var(--tag-bg);
+            color: #cbd5e1;
+            padding: 2px 6px;
+            border-radius: 4px;
+        }}
+        .person-tag {{
+            font-size: 11px;
+            background: var(--person-tag);
+            color: #fff;
+            font-weight: 600;
+            padding: 2px 6px;
+            border-radius: 4px;
+        }}
+        .card-footer {{
+            margin-top: auto;
+            display: flex;
+            justify-content: space-between;
+            font-size: 11px;
+            color: var(--text-muted);
+            border-top: 1px solid rgba(255, 255, 255, 0.05);
+            padding-top: 6px;
+        }}
+        #no-results {{
+            grid-column: 1 / -1;
+            text-align: center;
+            padding: 60px 0;
+            color: var(--text-muted);
+            font-size: 16px;
+        }}
+    </style>
+</head>
+<body>
+    <header>
+        <h1>🖼️ 批量图片识别分类清单 (综合视图)</h1>
+        <div class="meta-bar">
+            <span class="stat-badge">扫描总数: <b>{stats.get('total_scanned', 0)}</b></span>
+            <span class="stat-badge">成功处理: <b>{stats.get('total_success', 0)}</b></span>
+            <span class="stat-badge">总耗时: <b>{stats.get('elapsed_seconds', 0):.2f}s</b></span>
+            <span class="stat-badge">处理速度: <b>{stats.get('fps', 0):.1f} FPS</b></span>
+        </div>
+    </header>
+
+    <div class="category-summary" id="categorySummary"></div>
+
+    <div class="controls">
+        <input type="text" class="search-box" id="searchBox" placeholder="搜索文件名、分类、具体人物ID (如 Person_001)...">
+        <div class="cat-tabs" id="catTabs"></div>
+    </div>
+
+    <div class="gallery-grid" id="galleryGrid"></div>
+    <div id="no-results" style="display: none;">未找到匹配的图片记录</div>
+
+    <script>
+        const allRecords = {json_data};
+        const allCategories = {categories_json};
+        let currentCategory = "全部";
+        let searchQuery = "";
+
+        const summaryContainer = document.getElementById("categorySummary");
+        const tabsContainer = document.getElementById("catTabs");
+        const gridContainer = document.getElementById("galleryGrid");
+        const searchBox = document.getElementById("searchBox");
+        const noResults = document.getElementById("no-results");
+
+        const categoryCounts = {{ "全部": allRecords.length }};
+        allRecords.forEach(r => {{
+            const cat = r.primary_category || "未分类";
+            categoryCounts[cat] = (categoryCounts[cat] || 0) + 1;
+        }});
+
+        let summaryHtml = `
+            <div class="summary-pill" onclick="selectCategory('全部')">
+                <span class="name">全部图片</span>
+                <span class="count">${{allRecords.length}}</span>
+            </div>
+        `;
+        allCategories.forEach(cat => {{
+            const count = categoryCounts[cat] || 0;
+            if (count > 0) {{
+                summaryHtml += `
+                    <div class="summary-pill" onclick="selectCategory('${{cat}}')">
+                        <span class="name">${{cat}}</span>
+                        <span class="count">${{count}}</span>
+                    </div>
+                `;
+            }}
+        }});
+        summaryContainer.innerHTML = summaryHtml;
+
+        function renderTabs() {{
+            let tabsHtml = `<button class="tab-btn ${{currentCategory === '全部' ? 'active' : ''}}" onclick="selectCategory('全部')">全部 (${{allRecords.length}})</button>`;
+            allCategories.forEach(cat => {{
+                const count = categoryCounts[cat] || 0;
+                if (count > 0) {{
+                    tabsHtml += `<button class="tab-btn ${{currentCategory === cat ? 'active' : ''}}" onclick="selectCategory('${{cat}}')">${{cat}} (${{count}})</button>`;
+                }}
+            }});
+            tabsContainer.innerHTML = tabsHtml;
+        }}
+
+        window.selectCategory = function(cat) {{
+            currentCategory = cat;
+            renderTabs();
+            renderGallery();
+        }};
+
+        searchBox.addEventListener("input", (e) => {{
+            searchQuery = e.target.value.trim().toLowerCase();
+            renderGallery();
+        }});
+
+        function renderGallery() {{
+            const filtered = allRecords.filter(r => {{
+                const matchCategory = (currentCategory === "全部") || (r.primary_category === currentCategory);
+                if (!matchCategory) return false;
+
+                if (!searchQuery) return true;
+                const matchName = r.filename.toLowerCase().includes(searchQuery);
+                const matchPersons = (r.persons_present || []).some(p => p.toLowerCase().includes(searchQuery));
+                const matchTags = (r.predictions || []).some(p => p.category.toLowerCase().includes(searchQuery));
+                return matchName || matchPersons || matchTags;
+            }});
+
+            if (filtered.length === 0) {{
+                gridContainer.innerHTML = "";
+                noResults.style.display = "block";
+                return;
+            }}
+            noResults.style.display = "none";
+
+            let cardsHtml = "";
+            filtered.forEach(r => {{
+                const confPercent = Math.round(r.confidence * 100);
+                const tagsHtml = (r.predictions || []).map(p => 
+                    `<span class="tag">${{p.category}} ${{Math.round(p.confidence * 100)}}%</span>`
+                ).join("");
+
+                const personsHtml = (r.persons_present || []).map(p => 
+                    `<span class="person-tag">👤 ${{p}}</span>`
+                ).join("");
+                
+                const imgUrl = "file://" + encodeURI(r.absolute_path);
+
+                cardsHtml += `
+                    <div class="card">
+                        <div class="img-container">
+                            <img src="${{imgUrl}}" alt="${{r.filename}}" loading="lazy">
+                            <div class="card-badge">${{r.primary_category}} · ${{confPercent}}%</div>
+                        </div>
+                        <div class="card-body">
+                            <div class="card-title" title="${{r.filename}}">${{r.filename}}</div>
+                            ${{personsHtml ? `<div class="card-tags">${{personsHtml}}</div>` : ''}}
+                            <div class="card-tags">${{tagsHtml}}</div>
+                            <div class="card-footer">
+                                <span>${{r.width}}×${{r.height}} · ${{r.file_size_kb}}KB</span>
+                                <span title="${{r.relative_path}}">${{r.relative_path.length > 20 ? '...' + r.relative_path.slice(-18) : r.relative_path}}</span>
+                            </div>
+                        </div>
+                    </div>
+                `;
+            }});
+            gridContainer.innerHTML = cardsHtml;
+        }}
+
+        renderTabs();
+        renderGallery();
+    </script>
+</body>
+</html>"""
+        with open(output_path, "w", encoding="utf-8") as f:
+            f.write(html_content)
+        console.print(f"[bold green]✓[/bold green] 综合 HTML 报表已生成: [cyan]{output_path}[/cyan]")
+
+
+# ==========================================
+# 辅助函数与命令行主流程
+# ==========================================
+def scan_images(directory: Path, recursive: bool = True) -> List[Path]:
+    images = []
+    if recursive:
+        for ext in SUPPORTED_EXTENSIONS:
+            images.extend(directory.rglob(f"*{ext}"))
+            images.extend(directory.rglob(f"*{ext.upper()}"))
+    else:
+        for ext in SUPPORTED_EXTENSIONS:
+            images.extend(directory.glob(f"*{ext}"))
+            images.extend(directory.glob(f"*{ext.upper()}"))
+    return sorted(list(set(images)))
+
+
+def parse_custom_categories(cat_str_or_file: str) -> Dict[str, List[str]]:
+    if os.path.isfile(cat_str_or_file):
+        with open(cat_str_or_file, "r", encoding="utf-8") as f:
+            data = json.load(f)
+            if isinstance(data, dict):
+                return {k: (v if isinstance(v, list) else [v]) for k, v in data.items()}
+            elif isinstance(data, list):
+                categories = data
+            else:
+                raise ValueError("JSON 配置文件格式应为字典或列表")
+    else:
+        categories = [c.strip() for c in cat_str_or_file.split(",") if c.strip()]
+
+    prompts_map = {}
+    for c in categories:
+        prompts_map[c] = [
+            f"一张{c}的高清照片",
+            f"{c}的特写照片",
+            f"主体为{c}的图像",
+            f"美丽的{c}",
+            f"{c}画面",
+            c
+        ]
+    return prompts_map
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="🚀 高性能批量图片与具体人物识别分类器 (仅生成分类清单，不移动/复制原文件)",
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter
+    )
+    parser.add_argument("input_dir", type=str, help="待分类的图片文件夹路径")
+    parser.add_argument("-o", "--output", type=str, default=None, help="输出清单文件基础路径 (默认保存在输入目录下)")
+    parser.add_argument("--format", choices=["all", "csv", "json", "html"], default="all", help="输出报表格式")
+    parser.add_argument("-b", "--batch-size", type=int, default=64, help="CLIP 批处理大小")
+    parser.add_argument("-w", "--workers", type=int, default=4, help="DataLoader 图像解码读取 Worker 数量")
+    parser.add_argument("-t", "--threshold", type=float, default=0.20, help="最低场景置信度过滤阈值")
+    parser.add_argument("-k", "--top-k", type=int, default=3, help="记录前 K 个匹配标签及置信度")
+    parser.add_argument(
+        "-c", "--categories", type=str, default="default",
+        help="分类体系: 'default', 'simple' 或自定义逗号列表如 '男生,女生,合影,风景,美食,宠物' 或 JSON 文件路径"
+    )
+    parser.add_argument("--no-recursive", action="store_true", help="不递归扫描子目录 (默认会递归扫描)")
+    parser.add_argument("--device", choices=["auto", "mps", "cuda", "cpu"], default="auto", help="计算设备选择")
+    parser.add_argument("--model", type=str, default="ViT-B-16", help="Chinese-CLIP 模型规格")
+
+    # 人脸识别与独立人物清单参数
+    parser.add_argument(
+        "-F", "--face-cluster", action="store_true", default=True,
+        help="开启具体人物长相识别与无监督人脸聚类 (默认开启)"
+    )
+    parser.add_argument(
+        "--no-face-cluster", action="store_false", dest="face_cluster",
+        help="关闭人脸人物聚类，仅进行通用场景分类"
+    )
+    parser.add_argument(
+        "--face-threshold", type=float, default=0.40,
+        help="人脸聚类余弦距离阈值 (0.35~0.45 之间，值越小归为同一人要求越严格)"
+    )
+
+    args = parser.parse_args()
+
+    input_path = Path(args.input_dir).resolve()
+    if not input_path.exists() or not input_path.is_dir():
+        console.print(f"[bold red]错误:[/bold red] 目标文件夹不存在: {input_path}")
+        sys.exit(1)
+
+    console.print(Panel.fit(
+        "[bold cyan]⚡ 批量图片与具体人物识别分类器[/bold cyan]\n"
+        "[dim]场景多模态分类 + 人物长相自动聚类编号 · 独立人物清单 · 零文件变动[/dim]",
+        box=box.ROUNDED
+    ))
+
+    # 1. 解析分类体系
+    if args.categories == "default":
+        category_prompts = DEFAULT_CATEGORY_PROMPTS
+    elif args.categories == "simple":
+        category_prompts = PEOPLE_SCENERY_PROMPTS
+    else:
+        category_prompts = parse_custom_categories(args.categories)
+
+    # 2. 扫描图片
+    console.print(f"[dim]正在扫描图片文件: {input_path}...[/dim]")
+    image_paths = scan_images(input_path, recursive=not args.no_recursive)
+    total_images = len(image_paths)
+
+    if total_images == 0:
+        console.print(f"[bold yellow]提示:[/bold yellow] 在 {input_path} 下未找到任何支持的图片文件。")
+        sys.exit(0)
+
+    console.print(f"[bold green]✓[/bold green] 共发现 [bold cyan]{total_images}[/bold cyan] 张待识别图片")
+
+    # 3. 初始化通用分类器
+    classifier = FastImageClassifier(
+        model_name=args.model,
+        device=args.device,
+        use_fp16=True
+    )
+    classifier.setup_categories(category_prompts)
+
+    # 4. 初始化人脸聚类管理器 (如果启用)
+    face_manager: Optional[FaceClusterManager] = None
+    if args.face_cluster and FACENET_AVAILABLE:
+        face_manager = FaceClusterManager(
+            device=args.device,
+            distance_threshold=args.face_threshold
+        )
+
+    # 5. 执行 CLIP 场景分类
+    dataset = FastImageDataset(image_paths, transform=classifier.preprocess)
+    loader = DataLoader(
+        dataset,
+        batch_size=args.batch_size,
+        shuffle=False,
+        num_workers=min(args.workers, os.cpu_count() or 4),
+        collate_fn=safe_collate_fn,
+        pin_memory=(classifier.device == "cuda")
+    )
+
+    all_records: List[Dict] = []
+    category_counter: Dict[str, int] = {}
+    failed_count = 0
+    start_time = time.time()
+
+    with Progress(
+        SpinnerColumn(),
+        TextColumn("[progress.description]{task.description}"),
+        BarColumn(),
+        TaskProgressColumn(),
+        MofNCompleteColumn(),
+        "•",
+        TimeElapsedColumn(),
+        "• 剩余:",
+        TimeRemainingColumn(),
+        console=console
+    ) as progress:
+        task1 = progress.add_task("[cyan]Step 1/2: 批量识别场景类别...", total=total_images)
+
+        for tensors, paths, sizes, widths, heights, errors, failed_batch in loader:
+            for f_item in failed_batch:
+                f_path = f_item[1]
+                rel_path = str(Path(f_path).relative_to(input_path))
+                all_records.append({
+                    "filename": Path(f_path).name,
+                    "relative_path": rel_path,
+                    "absolute_path": f_path,
+                    "primary_category": "读取失败",
+                    "raw_top1_category": "",
+                    "confidence": 0.0,
+                    "predictions": [],
+                    "persons_present": [],
+                    "file_size_kb": f_item[2],
+                    "width": 0,
+                    "height": 0,
+                    "status": f"Error: {f_item[5]}"
+                })
+                failed_count += 1
+                progress.advance(task1, 1)
+
+            if tensors is None or len(tensors) == 0:
+                continue
+
+            batch_predictions = classifier.classify_batch(
+                tensors,
+                top_k=args.top_k,
+                threshold=args.threshold
+            )
+
+            for i, res in enumerate(batch_predictions):
+                img_p = paths[i]
+                rel_p = str(Path(img_p).relative_to(input_path))
+                primary_cat = res["primary_category"]
+                category_counter[primary_cat] = category_counter.get(primary_cat, 0) + 1
+
+                all_records.append({
+                    "filename": Path(img_p).name,
+                    "relative_path": rel_p,
+                    "absolute_path": img_p,
+                    "primary_category": primary_cat,
+                    "raw_top1_category": res["raw_top1_category"],
+                    "confidence": res["confidence"],
+                    "predictions": res["predictions"],
+                    "persons_present": [],
+                    "file_size_kb": sizes[i],
+                    "width": widths[i],
+                    "height": heights[i],
+                    "status": "Success"
+                })
+
+            progress.advance(task1, len(paths))
+
+    # 6. 执行具体人物人脸检测与聚类 (Step 2)
+    person_manifest: Dict[str, Dict] = {}
+    photo_to_persons: Dict[str, List[str]] = defaultdict(list)
+
+    if face_manager is not None:
+        all_detected_faces = []
+        with Progress(
+            SpinnerColumn(),
+            TextColumn("[progress.description]{task.description}"),
+            BarColumn(),
+            TaskProgressColumn(),
+            MofNCompleteColumn(),
+            "•",
+            TimeElapsedColumn(),
+            console=console
+        ) as progress:
+            task2 = progress.add_task("[magenta]Step 2/2: 人物长相检测与特征提取...", total=len(image_paths))
+            for p in image_paths:
+                faces = face_manager.extract_faces_from_image(str(p))
+                all_detected_faces.extend(faces)
+                progress.advance(task2, 1)
+
+        if all_detected_faces:
+            person_manifest, photo_to_persons = face_manager.cluster_faces(all_detected_faces)
+            # 将人物识别结果回填到综合记录中
+            for rec in all_records:
+                abs_p = rec["absolute_path"]
+                if abs_p in photo_to_persons:
+                    rec["persons_present"] = photo_to_persons[abs_p]
+
+    elapsed = time.time() - start_time
+    fps = total_images / max(elapsed, 0.001)
+
+    # 7. 打印统计表格
+    console.print()
+    table = Table(title="📊 综合场景分类统计", box=box.ROUNDED)
+    table.add_column("场景类别", style="cyan", justify="left")
+    table.add_column("图片数量", style="magenta", justify="right")
+    table.add_column("占比", style="green", justify="right")
+
+    for cat, count in sorted(category_counter.items(), key=lambda x: x[1], reverse=True):
+        ratio = f"{(count / max(total_images, 1)) * 100:.1f}%"
+        table.add_row(cat, str(count), ratio)
+
+    console.print(table)
+
+    if person_manifest:
+        p_table = Table(title="👥 独立人物聚类统计 (Top 10)", box=box.ROUNDED)
+        p_table.add_column("人物编号", style="yellow", justify="left")
+        p_table.add_column("出现照片数量", style="cyan", justify="right")
+        p_table.add_column("代表照片", style="dim", justify="left")
+
+        for pid, pdata in list(person_manifest.items())[:10]:
+            p_table.add_row(pid, str(pdata["photo_count"]), Path(pdata["representative_photo"]).name)
+        console.print(p_table)
+
+    console.print(f"[bold green]✨ 完成![/bold green] 共处理 [bold]{total_images}[/bold] 张图片 | 总耗时: [bold yellow]{elapsed:.2f}s[/bold yellow] | 吞吐速度: [bold cyan]{fps:.1f} 张/秒 (FPS)[/bold cyan]")
+
+    # 8. 导出报表清单 (综合清单 + 独立人物清单)
+    timestamp_str = datetime.now().strftime("%Y%m%d_%H%M%S")
+    if args.output:
+        base_out = Path(args.output).resolve()
+        if base_out.is_dir():
+            base_out = base_out / f"classification_report_{timestamp_str}"
+    else:
+        base_out = input_path / f"classification_report_{timestamp_str}"
+
+    stats = {
+        "total_scanned": total_images,
+        "total_success": total_images - failed_count,
+        "total_failed": failed_count,
+        "elapsed_seconds": round(elapsed, 2),
+        "fps": round(fps, 1),
+        "input_directory": str(input_path),
+        "categories_used": list(category_prompts.keys()),
+        "category_distribution": category_counter,
+        "unique_persons_found": len(person_manifest)
+    }
+
+    # A. 导出通用场景分类清单
+    if args.format in ["all", "csv"]:
+        ReportGenerator.export_csv(all_records, base_out.with_suffix(".csv"))
+    if args.format in ["all", "json"]:
+        ReportGenerator.export_json(all_records, stats, base_out.with_suffix(".json"))
+    if args.format in ["all", "html"]:
+        ReportGenerator.export_html(all_records, stats, base_out.with_suffix(".html"))
+
+    # B. 导出独立人物分类清单与专属画廊
+    if person_manifest:
+        PersonReportGenerator.export_person_csv(person_manifest, photo_to_persons, base_out)
+        PersonReportGenerator.export_person_json(person_manifest, photo_to_persons, base_out)
+        PersonReportGenerator.export_person_html(person_manifest, photo_to_persons, base_out)
+
+
+if __name__ == "__main__":
+    main()
