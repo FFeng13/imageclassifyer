@@ -1258,19 +1258,30 @@ def save_processed_state(script_dir: Path, processed_paths: set):
         json.dump(payload, f, ensure_ascii=False, indent=2)
 
 
-def scan_images(directory: Path, recursive: bool = True, skip_paths: set = None) -> List[Path]:
-    """扫描图片，跳过已处理过的"""
+def scan_images(directory: Path, recursive: bool = True, skip_paths: set = None,
+                progress_callback=None) -> List[Path]:
+    """扫描图片，跳过已处理过的；递归时逐目录报告进度"""
     skip_paths = skip_paths or set()
     images = []
     extensions = SUPPORTED_EXTENSIONS
+
     if recursive:
-        for ext in extensions:
-            images.extend(directory.rglob(f"*{ext}"))
-            images.extend(directory.rglob(f"*{ext.upper()}"))
+        # 逐目录遍历，支持进度回调
+        dirs_visited = 0
+        for root, dirs, files in os.walk(str(directory)):
+            dirs_visited += 1
+            if progress_callback:
+                progress_callback(dirs_visited, root)
+            root_path = Path(root)
+            for fname in files:
+                fpath = root_path / fname
+                if fpath.suffix.lower() in extensions:
+                    images.append(fpath)
     else:
         for ext in extensions:
             images.extend(directory.glob(f"*{ext}"))
             images.extend(directory.glob(f"*{ext.upper()}"))
+
     # 去重并跳过已处理的
     unique = sorted(list(set(images)))
     return [p for p in unique if str(p.resolve()) not in skip_paths]
@@ -1376,11 +1387,48 @@ def main():
                                      f"主体为{cat}的图像", f"美丽的{cat}", f"{cat}画面", cat]
 
     # 扫描图片（跳过已处理的）
-    console.print(f"[dim]正在扫描图片文件: {input_path}...[/dim]")
+    scan_start = time.time()
     script_dir = Path(__file__).resolve().parent
     processed_paths = load_processed_state(script_dir)
-    image_paths = scan_images(input_path, recursive=c["recursive"], skip_paths=processed_paths)
+    console.print(f"[dim]正在扫描图片文件: {input_path}...[/dim]")
+
+    dir_count = [0]
+    found_count = [0]
+    skip_count = [0]
+
+    def on_dir_visited(count: int, root: str):
+        dir_count[0] = count
+
+    def on_file_found():
+        found_count[0] += 1
+
+    def on_file_skipped():
+        skip_count[0] += 1
+
+    console.print(f"[dim]正在扫描目录树: {input_path}...[/dim]")
+    with Progress(
+        SpinnerColumn(),
+        TextColumn("[progress.description]{task.description}"),
+        BarColumn(),
+        MofNCompleteColumn(),
+        "•",
+        TimeElapsedColumn(),
+        "• 已找到:",
+        TaskProgressColumn(),
+        console=console,
+    ) as progress:
+        scan_task = progress.add_task("[cyan]扫描图片文件...", total=None)
+
+        def progress_callback(d_count: int, root: str):
+            on_dir_visited(d_count)
+            progress.update(scan_task,
+                           description=f"[cyan]扫描图片文件[/cyan] 📂 {Path(root).relative_to(input_path)}")
+
+        image_paths = scan_images(input_path, recursive=c["recursive"],
+                                  skip_paths=processed_paths,
+                                  progress_callback=progress_callback)
     total_images = len(image_paths)
+    scan_elapsed = time.time() - scan_start
 
     if total_images == 0:
         console.print(f"[bold yellow]提示:[/bold yellow] 该目录下没有新图片需要处理（已全部处理过或未找到图片）。")
@@ -1388,7 +1436,12 @@ def main():
 
     skipped = len(processed_paths)
     cat_count = len(category_prompts)
-    console.print(f"[bold green]✓[/bold green] 共发现 [bold cyan]{total_images}[/bold cyan] 张待处理图片" + (f"（已跳过 [dim]{skipped}[/dim] 张已处理的）" if skipped else ""))
+    console.print(
+        f"[bold green]✓ 扫描完成[/bold green] | 遍历 [cyan]{dir_count[0]}[/cyan] 个目录 | "
+        f"发现 [bold cyan]{total_images}[/bold cyan] 张新图片 "
+        f"（已跳过 [dim]{skipped}[/dim] 张已处理）"
+        f" | 耗时 [yellow]{scan_elapsed:.2f}s[/yellow]"
+    )
     console.print(f"[dim]   ↳ 分类体系: {cat_count} 个类别 | Batch Size: {c['batch_size']} | Workers: {c['workers']}[/dim]")
 
     # 3. 初始化通用分类器
