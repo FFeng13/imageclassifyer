@@ -1258,6 +1258,14 @@ def save_processed_state(script_dir: Path, processed_paths: set):
         json.dump(payload, f, ensure_ascii=False, indent=2)
 
 
+def _safe_relpath(fpath: str, base: Path) -> str:
+    """计算相对路径，失败时返回绝对路径"""
+    try:
+        return str(Path(fpath).relative_to(base))
+    except ValueError:
+        return fpath
+
+
 def scan_images(directory: Path, recursive: bool = True, skip_paths: set = None,
                 progress_callback=None) -> List[Path]:
     """扫描图片，跳过已处理过的；递归时逐目录报告进度"""
@@ -1504,7 +1512,7 @@ def main():
         for tensors, paths, sizes, widths, heights, errors, failed_batch in loader:
             for f_item in failed_batch:
                 f_path = f_item[1]
-                rel_path = str(Path(f_path).relative_to(script_dir))
+                rel_path = _safe_relpath(f_path, script_dir)
                 row = {
                     "文件名": Path(f_path).name,
                     "主要分类": "读取失败",
@@ -1540,7 +1548,7 @@ def main():
 
             for i, res in enumerate(batch_predictions):
                 img_p = paths[i]
-                rel_p = str(Path(img_p).relative_to(script_dir))
+                rel_p = _safe_relpath(img_p, script_dir)
                 primary_cat = res["primary_category"]
                 category_counter[primary_cat] = category_counter.get(primary_cat, 0) + 1
                 preds = res.get("predictions", [])
