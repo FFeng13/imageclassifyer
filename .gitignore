@@ -22,6 +22,9 @@ test_images/classification_report_*
 *.json
 !categories_config.json
 
+# Incremental processing state (machine-local)
+.classification_state.json
+
 # OS files
 .DS_Store
 Thumbs.db

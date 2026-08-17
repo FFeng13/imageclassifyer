@@ -1,79 +1,125 @@
-# ⚡ 高性能批量图片识别分类器 (Fast Batch Image Classifier)
+# ⚡ 批量图片识别分类器
 
-基于 **Chinese-CLIP (ViT-B-16)** 与 **Apple Silicon (MPS GPU) / CUDA 批处理加速** 的极速批量图片识别与清单记录工具。
-
----
-
-## 🌟 核心特性
-
-* 🚀 **极速批处理 (150 ~ 300+ FPS)**：
-  * **文本特征预编译 (Precomputed Text Embeddings)**：启动时一次性计算标签特征向量，分类仅需微秒级矩阵点乘。
-  * **Apple Silicon MPS + FP16 半精度加速**：在 Mac 上自动调用 GPU 并发计算。
-  * **多线程异步 DataLoader**：图像并行解码，避免磁盘 I/O 阻塞。
-* 👥 **人物长相自动聚类与独立编号 (Person_001, Person_002...)**：
-  * 基于 **FaceNet (InceptionResnetV1 + MTCNN)** 自动检测人脸并提取 512 维特征向量。
-  * 使用 **余弦距离层次聚类算法**，自动将长相相似的人归为同一人并按出镜频次编号。
-  * **支持合影多人物关联**：单张照片若出现多个人物（如小明、小红），会同时记录关联。
-* 📁 **零文件搬移（仅输出清单）**：
-  * **绝不对原图片进行移动、复制或修改**，纯读取分析。
-* 📊 **双轨制报表与专属人物画廊**：
-  * **综合场景清单**：CSV / JSON / HTML（含场景类别、置信度、包含的具体人物编号）。
-  * **专属独立人物清单**：
-    * `_person_summary.csv`（人物编号、出现频次、包含该人物的所有照片列表、代表头像）。
-    * `_photo_person_mapping.csv`（照片到人物的映射关系）。
-    * `_person_manifest.json`（完整结构化人物数据）。
-    * `_person_gallery.html`（**Apple Photos 风格的人物相册画廊**，支持头像卡片浏览、按人物筛选照片、**网页上直接双击改名并一键导出映射表**！）。
+基于 **Chinese-CLIP (ViT-B-16)** 与 **Apple Silicon (MPS GPU)** 的图片批量识别工具。拖入文件夹即可，无需记任何参数。
 
 ---
 
-## 🛠️ 快速上手
+## 🚀 快速开始
 
-### 1. 最简运行（使用默认全面分类模版）
+### 使用方式
+
+**把图片文件夹拖到 `classify.sh` 上，或者在终端运行：**
 
 ```bash
 ./classify.sh /path/to/your/photos
 ```
 
-运行后将自动扫描该文件夹（及所有子目录）下的所有图片，并在控制台展示实时进度条、统计图表，同时在目录下生成对应时间戳的 `.csv`、`.json`、`.html` 分类清单。
+所有参数都已写在 `imageclassifyer.py` 顶部的 `CONFIG` 字典里，需要改的时候直接编辑那个字典。
 
-### 2. 自定义分类标签
+---
 
-你可以通过 `-c` 参数自由传入任意中文标签（逗号分隔）：
+## 📋 输出清单
 
-```bash
-./classify.sh /path/to/your/photos -c "男生,女生,多人合影,自然风景,美食,宠物"
+处理完成后，脚本所在目录下会生成以下文件：
+
+| 文件 | 说明 |
+|------|------|
+| `classification_report.csv` | **主力文件** — 每张图一行，含分类、置信度、分辨率、文件大小、人物关联 |
+| `classification_report.json` | 同上，结构化 JSON |
+| `classification_report.html` | **交互式 HTML 画廊**（按类别筛选、搜索文件名/人物 ID，双击打开） |
+| `classification_report_person_summary.csv` | 人物维度汇总（Person_001 出现几张照片、代表头像） |
+| `classification_report_photo_person_mapping.csv` | 每张照片中出现的人物 |
+| `classification_report_person_manifest.json` | 完整结构化人物数据 |
+| `classification_report_person_gallery.html` | **Apple Photos 风格人物相册**（双击人物名称可改名，一键导出映射表） |
+| `.classification_state.json` | 增量处理状态（已处理图片路径记录，下次自动跳过） |
+
+### CSV 字段说明
+
 ```
-
-或者使用 JSON 配置文件自定义详细的 Prompt 模版：
-
-```bash
-./classify.sh /path/to/your/photos -c ./categories_config.json
+文件名 | 主要分类 | 最高置信度 | 包含具体人物 | Top2分类 | Top2置信度 |
+Top3分类 | Top3置信度 | 所有候选标签 | 相对路径 | 绝对路径 | 文件大小(KB) | 分辨率 | 状态
 ```
 
 ---
 
-## ⚙️ 常用命令行参数
+## 🔄 增量处理
 
-| 参数 | 缩写 | 默认值 | 说明 |
-| :--- | :--- | :--- | :--- |
-| `input_dir` | - | **必填** | 待识别的图片文件夹路径 |
-| `--categories` | `-c` | `default` | 分类体系：`default`（11大常用类）、`simple`（人物/风景/其他）或逗号分隔列表/JSON路径 |
-| `--batch-size` | `-b` | `64` | 每次批量推理的图片数量 |
-| `--workers` | `-w` | `4` | 多线程读取图片的 Worker 数量 |
-| `--threshold` | `-t` | `0.20` | 最低置信度阈值（低于该值标记为未分类） |
-| `--top-k` | `-k` | `3` | 记录置信度最高的前 K 个预测标签 |
-| `--format` | - | `all` | 导出格式：`all` (CSV+JSON+HTML) / `csv` / `json` / `html` |
-| `--output` | `-o` | 自动生成 | 指定报表输出路径 |
-| `--no-recursive` | - | `False` | 仅扫描当前目录，不递归扫描子文件夹 |
-| `--device` | - | `auto` | 计算设备：`auto` (自动识别 MPS/CUDA) / `mps` / `cuda` / `cpu` |
+脚本会自动记住已经处理过的图片，下次运行同一目录时**只处理新增的图片**，不会重复处理。
+
+- 状态记录在 `.classification_state.json` 中
+- CSV 会自动增量追加，不会覆盖已有内容
+- JSON / HTML / 人物清单会在每次运行后重新生成全量版本
+- **想清空重跑**：删除 `.classification_state.json` 即可
 
 ---
 
-## 📑 输出清单示例
+## ⚙️ 自定义设置
 
-### 1. 控制台汇总
-```text
-      📊 分类统计结果汇总      
+所有参数集中在 `imageclassifyer.py` 开头的 `CONFIG` 字典中：
+
+```python
+CONFIG = {
+    "categories": "default",        # 分类系统
+    "batch_size": 256,              # 每次处理图片数 (MPS 推荐 256)
+    "workers": 4,                   # 多线程读取 Worker 数
+    "threshold": 0.20,              # 最低置信度阈值
+    "top_k": 3,                     # 记录前 K 个预测标签
+    "output_format": "all",         # 输出格式
+    "recursive": True,              # 是否递归扫描子目录
+    "device": "auto",               # 计算设备
+    "model": "ViT-B-16",            # 模型规格
+    "face_cluster": True,           # 是否开启人脸聚类
+    "face_threshold": 0.40,         # 人脸聚类阈值
+}
+```
+
+### 分类系统选项
+
+| 值 | 说明 |
+|----|------|
+| `"default"` | 11 大类（女生、男生、多人合影、自然风景、城市建筑、美食饮品、宠物动物、植物花卉、动漫插画、文档截图、车辆交通） |
+| `"simple"` | 3 大类（人物、风景、其他） |
+| `"男生,女生,风景,美食"` | 逗号分隔的自定义分类名 |
+| `"./my_categories.json"` | JSON 配置文件路径 |
+
+### JSON 配置文件格式
+
+```json
+{
+  "女生": ["一张年轻女生的单人照片", "女性肖像特写"],
+  "男生": ["一张年轻男生的单人照片", "男性肖像特写"],
+  "风景": ["美丽的自然风光", "高山森林河流湖泊"]
+}
+```
+
+---
+
+## 🛠️ 首次运行
+
+```bash
+# 1. 安装依赖（仅首次）
+uv venv --python 3.12 .venv && uv pip install -r requirements.txt
+
+# 2. 运行
+./classify.sh /path/to/photos
+```
+
+首次运行会自动下载 Chinese-CLIP 模型（约 753MB，缓存到 `~/.cache/chinese_clip/`）。
+
+---
+
+## 💻 硬件要求
+
+- **推荐**: Apple Silicon Mac（MPS GPU 加速，150-300+ 张/秒）
+- **支持**: CUDA 显卡 / CPU（仅降速）
+- 人脸检测模块的 MTCNN 始终在 CPU 上运行（MPS 有已知兼容问题）
+
+---
+
+## 📊 输出示例
+
+```
+      📊 分类统计结果汇总
 ╭──────────┬──────────┬───────╮
 │ 分类类别 │ 图片数量 │  占比 │
 ├──────────┼──────────┼───────┤
@@ -85,6 +131,3 @@
 ╰──────────┴──────────┴───────╯
 ✨ 完成! 共处理 1000 张图片 | 耗时: 3.82s | 吞吐速度: 261.8 张/秒 (FPS)
 ```
-
-### 2. 交互式 HTML 报表画廊
-直接双击打开生成的 `classification_report_xxx.html`，即可在浏览器中可视化浏览所有图片、按类别一键筛选、搜索查看。
