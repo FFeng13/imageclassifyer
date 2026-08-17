@@ -48,6 +48,12 @@ from sklearn.cluster import AgglomerativeClustering, DBSCAN
 import torch
 from torch.utils.data import DataLoader, Dataset
 
+try:
+    import psutil
+    HAS_PSUTIL = True
+except ImportError:
+    HAS_PSUTIL = False
+
 # iPhone HEIC 格式支持
 try:
     import pillow_heif
@@ -231,25 +237,46 @@ class FastImageClassifier:
             download_root=cache_dir
         )
         self.model.eval()
+        console.print("[dim]   ↳ 模型权重已加载，正在预热...[/dim]")
+
+        # 预热模型（一次空 forward，触发 JIT/cuDNN 编译，后续 batch 速度更稳定）
+        try:
+            img_size = self.model.visual.image_size
+        except AttributeError:
+            img_size = 224
+        warmup_tensor = torch.zeros((1, 3, img_size, img_size),
+                                     device=self.device, dtype=torch.half if self.use_fp16 else torch.float32)
+        with torch.no_grad():
+            _ = self.model.encode_image(warmup_tensor)
+        if self.device == "cuda":
+            torch.cuda.synchronize()
+        elif self.device == "mps":
+            torch.mps.synchronize()
+        del warmup_tensor
+        console.print("[dim]   ↳ 模型预热完成，已就绪[/dim]")
         self.category_names: List[str] = []
         self.text_features: Optional[torch.Tensor] = None
 
     def setup_categories(self, category_prompts: Dict[str, List[str]]):
         self.category_names = list(category_prompts.keys())
+        cat_count = len(self.category_names)
+        console.print(f"[dim]   ↳ 正在预计算 {cat_count} 个类别的文本特征向量...[/dim]")
         category_embeddings = []
 
         with torch.no_grad():
-            for cat_name, prompts in category_prompts.items():
+            for idx, (cat_name, prompts) in enumerate(category_prompts.items(), 1):
                 tokens = clip.tokenize(prompts).to(self.device)
                 features = self.model.encode_text(tokens)
                 features = features / features.norm(dim=-1, keepdim=True)
                 mean_feature = features.mean(dim=0, keepdim=True)
                 mean_feature = mean_feature / mean_feature.norm(dim=-1, keepdim=True)
                 category_embeddings.append(mean_feature)
+                console.print(f"[dim]      [{idx}/{cat_count}] {cat_name} ({len(prompts)} prompts)[/dim]")
 
             self.text_features = torch.cat(category_embeddings, dim=0)
             if self.use_fp16:
                 self.text_features = self.text_features.half()
+            console.print(f"[bold green]✓[/bold green] 文本特征向量预计算完成 ({cat_count} 类)")
 
     @torch.no_grad()
     def classify_batch(self, image_tensors: torch.Tensor, top_k: int = 3, threshold: float = 0.20) -> List[Dict]:
@@ -1360,7 +1387,9 @@ def main():
         sys.exit(0)
 
     skipped = len(processed_paths)
+    cat_count = len(category_prompts)
     console.print(f"[bold green]✓[/bold green] 共发现 [bold cyan]{total_images}[/bold cyan] 张待处理图片" + (f"（已跳过 [dim]{skipped}[/dim] 张已处理的）" if skipped else ""))
+    console.print(f"[dim]   ↳ 分类体系: {cat_count} 个类别 | Batch Size: {c['batch_size']} | Workers: {c['workers']}[/dim]")
 
     # 3. 初始化通用分类器
     classifier = FastImageClassifier(
@@ -1505,6 +1534,8 @@ def main():
     photo_to_persons: Dict[str, List[str]] = defaultdict(list)
 
     if face_manager is not None:
+        face_worker_count = min(c["workers"], os.cpu_count() or 4)
+        console.print(f"[dim]↪ 已就绪: 人脸检测引擎 (MTCNN + FaceNet, {face_worker_count} 线程并行)[/dim]")
         with Progress(
             SpinnerColumn(),
             TextColumn("[progress.description]{task.description}"),
@@ -1517,9 +1548,6 @@ def main():
         ) as progress:
             task2 = progress.add_task("[magenta]Step 2/2: 人物长相检测与特征提取...", total=len(image_paths))
 
-            # 使用线程池并行检测人脸（MTCNN 在 CPU，IO 也占优）
-            face_worker_count = min(c["workers"], os.cpu_count() or 4)
-
             with ThreadPoolExecutor(max_workers=face_worker_count) as executor:
                 futures = {
                     executor.submit(face_manager.extract_faces_from_image, str(p)): p
@@ -1527,10 +1555,13 @@ def main():
                 }
 
                 all_detected_faces = []
+                face_count = 0
                 for future in futures:
                     faces = future.result()
                     all_detected_faces.extend(faces)
+                    face_count += len(faces)
                     progress.advance(task2, 1)
+                    progress.update(task2, description=f"[magenta]人物长相检测中... (已检测 {face_count} 张人脸)")
 
         if all_detected_faces:
             person_manifest, photo_to_persons = face_manager.cluster_faces(all_detected_faces)
@@ -1596,16 +1627,22 @@ def main():
     csv_fields_map = {k: k for k in CSV_FIELDS}
     all_records_for_export.extend(all_records)
 
+    total_records = len(all_records_for_export)
+    console.print(f"[dim]   ↳ 正在生成报表文件（基于 {total_records} 条记录）...[/dim]")
+
     # B. 导出 JSON
     if c["output_format"] in ["all", "json"] and all_records_for_export:
+        console.print(f"[dim]   ↳ 生成 JSON...[/dim]")
         ReportGenerator.export_json(all_records_for_export, stats, base_out.with_suffix(".json"))
 
     # C. 导出 HTML 综合画廊
     if c["output_format"] in ["all", "html"] and all_records_for_export:
+        console.print(f"[dim]   ↳ 生成 HTML 综合画廊...[/dim]")
         ReportGenerator.export_html(all_records_for_export, stats, base_out.with_suffix(".html"))
 
     # D. 导出独立人物清单与专属画廊
     if person_manifest:
+        console.print(f"[dim]   ↳ 生成人物专项报表（{len(person_manifest)} 人）...[/dim]")
         PersonReportGenerator.export_person_csv(person_manifest, photo_to_persons, base_out)
         PersonReportGenerator.export_person_json(person_manifest, photo_to_persons, base_out)
         PersonReportGenerator.export_person_html(person_manifest, photo_to_persons, base_out)
@@ -1615,6 +1652,44 @@ def main():
     save_processed_state(script_dir, all_processed)
     skipped_total = len(all_processed) - len(image_paths)
     console.print(f"[dim]已处理记录已保存 ([cyan]{len(image_paths)}[/cyan] 张新图，共 [cyan]{len(all_processed)}[/cyan] 张累计)[/dim]")
+
+    # 系统资源摘要
+    console.print()
+    if HAS_PSUTIL:
+        mem = psutil.virtual_memory()
+        console.print(
+            f"[dim]💻 系统内存: {mem.percent}% 已用 ({mem.used // (1024**2)} MB / {mem.total // (1024**2)} MB)"
+            + (f" | 交换区: {psutil.swap_memory().percent}%" if psutil.swap_memory().total > 0 else "")
+        )
+    if torch.cuda.is_available():
+        try:
+            alloc = torch.cuda.memory_allocated() / (1024**2)
+            reserved = torch.cuda.memory_reserved() / (1024**2)
+            console.print(f"[dim]🎮 CUDA 显存: 已分配 {alloc:.0f} MB | 已预留 {reserved:.0f} MB[/dim]")
+        except Exception:
+            pass
+    elif torch.backends.mps.is_available():
+        try:
+            mem_mb = torch.mps.get_memory_info()[0] / (1024**2)
+            console.print(f"[dim]🍎 MPS 内存: {mem_mb:.0f} MB 当前使用[/dim]")
+        except Exception:
+            pass
+
+    # 最终总结
+    failed_pct = (failed_count / max(total_images, 1)) * 100
+    face_pct = (len(set(p for p_list in photo_to_persons.values() for p in p_list)) / max(total_images - failed_count, 1)) * 100 if total_images > failed_count else 0
+    status_icon = "✅" if failed_pct < 5 else ("⚠️" if failed_pct < 20 else "❌")
+
+    console.print()
+    console.print(Panel(
+        f"{status_icon} [bold green]处理完成[/bold green]\n\n"
+        f"  图片总数: [bold cyan]{total_images}[/bold cyan] | 成功: [green]{total_images - failed_count}[/green] | 失败: [red]{failed_count}[/red] ({failed_pct:.1f}%)\n"
+        f"  含人脸照片: [bold cyan]{len(set(p for p_list in photo_to_persons.values() for p in p_list))}[/bold cyan] 张 ({face_pct:.1f}%)\n"
+        + (f"  识别独立人物: [bold cyan]{len(person_manifest)}[/bold cyan] 人\n" if person_manifest else "") +
+        f"  总耗时: [bold yellow]{elapsed:.2f}s[/bold yellow] | 速度: [bold cyan]{fps:.1f} 张/秒[/bold cyan]",
+        title="[bold]最终报告[/bold]",
+        box=box.ROUNDED,
+    ))
 
 
 if __name__ == "__main__":
