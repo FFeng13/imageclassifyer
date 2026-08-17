@@ -1464,6 +1464,7 @@ def main():
 
     pass_num = 0
     dir_count = [0]
+    processed_image_paths: set = set()  # 本轮实际已分类的图片路径
 
     def on_dir_visited(count: int):
         dir_count[0] = count
@@ -1473,6 +1474,7 @@ def main():
         pass_num += 1
         _interrupted = False  # 每轮开始前重置中断标志
         dir_count[0] = 0
+        processed_image_paths = set()
 
         # 1. 扫描新图片
         scan_start = time.time()
@@ -1594,6 +1596,7 @@ def main():
                         "predictions": [],
                         "persons_present": [],
                     })
+                    processed_image_paths.add(str(Path(f_path).resolve()))
                     failed_count += 1
                     progress.advance(task1, 1)
 
@@ -1608,6 +1611,7 @@ def main():
 
                 for i, res in enumerate(batch_predictions):
                     img_p = paths[i]
+                    processed_image_paths.add(str(Path(img_p).resolve()))
                     rel_p = _safe_relpath(img_p, script_dir)
                     primary_cat = res["primary_category"]
                     category_counter[primary_cat] = category_counter.get(primary_cat, 0) + 1
@@ -1652,8 +1656,8 @@ def main():
 
         if _interrupted:
             console.print("[yellow]轮次被中断，跳过人脸检测...[/yellow]")
-            # 仍需保存已处理状态
-            all_processed = processed_paths | {str(p.resolve()) for p in image_paths}
+            # 只保存实际已分类的图片（非全部扫描到的）
+            all_processed = processed_paths | processed_image_paths
             save_processed_state(script_dir, all_processed)
             break
 
@@ -1745,8 +1749,8 @@ def main():
         total_records = _generate_reports(all_records, stats, base_out,
                                           person_manifest, photo_to_persons, c["output_format"])
 
-        # 保存处理状态
-        all_processed = processed_paths | {str(p.resolve()) for p in image_paths}
+        # 保存处理状态（仅实际已分类的图片）
+        all_processed = processed_paths | processed_image_paths
         save_processed_state(script_dir, all_processed)
         console.print(f"[dim]已处理记录已保存 ([cyan]{len(image_paths)}[/cyan] 张新图，共 [cyan]{len(all_processed)}[/cyan] 张累计，报表 {total_records} 条)[/dim]")
 
