@@ -1386,6 +1386,13 @@ CONFIG = {
     "face_cluster": True,
     # 人脸聚类余弦距离阈值 (越小归为同一人越严格)
     "face_threshold": 0.40,
+    # 场景分类结果中可直接排除人脸检测的无人类别（命中这些类别的图片跳过 MTCNN）
+    # 默认类别中的: 自然风景, 城市建筑, 美食饮品, 植物花卉, 动漫插画, 文档截图, 车辆交通
+    # 注意: "宠物动物" 不排除（可能有人合影）; 低置信度的"未分类"也不排除
+    # 若为空列表 []，则自动根据类别名称中是否含"人/男/女/合影"等关键词推断
+    "face_skip_categories": [
+        "自然风景", "城市建筑", "美食饮品", "植物花卉", "动漫插画", "文档截图", "车辆交通",
+    ],
     # watch 模式下两次扫描之间的等待秒数
     "watch_interval": 180,
 }
@@ -1666,6 +1673,43 @@ def main():
         photo_to_persons: Dict[str, List[str]] = defaultdict(list)
 
         if face_manager is not None:
+            # 利用 Step 1 场景分类结果过滤：跳过确定无人的类别，大幅减少 MTCNN 调用量
+            configured_skip = c.get("face_skip_categories", [])
+            if configured_skip:
+                # 用户显式配置了跳过列表，直接使用
+                skip_cats = set(configured_skip)
+            else:
+                # 自动推断：从当前分类体系中排除含人物语义的类别，其余均视为无人场景
+                person_keywords = {"人", "男", "女", "合影", "自拍", "肖像", "portrait", "people", "person", "selfie", "group"}
+                skip_cats = set()
+                for cat_name in category_prompts.keys():
+                    if not any(kw in cat_name for kw in person_keywords):
+                        skip_cats.add(cat_name)
+                if skip_cats:
+                    console.print(f"[dim]  ↳ 自动检测无人场景类别: {', '.join(sorted(skip_cats))}[/dim]")
+            path_to_cat: Dict[str, str] = {}
+            for rec in all_records:
+                abs_p = rec.get("absolute_path", "")
+                if abs_p:
+                    path_to_cat[abs_p] = rec.get("raw_top1_category", rec.get("primary_category", ""))
+
+            face_eligible_paths = []
+            face_skipped_count = 0
+            for p in image_paths:
+                abs_p = str(p.resolve())
+                cat = path_to_cat.get(abs_p, "")
+                if cat in skip_cats:
+                    face_skipped_count += 1
+                else:
+                    face_eligible_paths.append(p)
+
+            if face_skipped_count > 0:
+                console.print(
+                    f"[dim]  ↳ 场景过滤: 跳过 [cyan]{face_skipped_count}[/cyan] 张无人场景图片 "
+                    f"({', '.join(sorted(skip_cats))})，"
+                    f"仅对 [bold cyan]{len(face_eligible_paths)}[/bold cyan] 张可能含人的图片执行人脸检测[/dim]"
+                )
+
             face_worker_count = min(c["workers"], os.cpu_count() or 4)
             with Progress(
                 SpinnerColumn(),
@@ -1677,12 +1721,12 @@ def main():
                 TimeElapsedColumn(),
                 console=console,
             ) as progress:
-                task2 = progress.add_task("[magenta]Step 2/2: 人物长相检测与特征提取...", total=len(image_paths))
+                task2 = progress.add_task("[magenta]Step 2/2: 人物长相检测与特征提取...", total=len(face_eligible_paths))
 
                 with ThreadPoolExecutor(max_workers=face_worker_count) as executor:
                     futures = {
                         executor.submit(face_manager.extract_faces_from_image, str(p)): p
-                        for p in image_paths
+                        for p in face_eligible_paths
                     }
 
                     detected = []
