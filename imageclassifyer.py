@@ -19,6 +19,7 @@ import csv
 import io
 import json
 import os
+import signal
 import sys
 import time
 from collections import defaultdict
@@ -71,6 +72,44 @@ except ImportError:
     FACENET_AVAILABLE = False
 
 console = Console()
+
+# 用于 watch 模式的优雅退出（Ctrl+C 完成当前轮次后退出）
+_interrupted = False
+
+
+def _handle_sigint(signum, frame):
+    global _interrupted
+    if _interrupted:
+        console.print("\n[bold red]强制退出[/bold red]")
+        sys.exit(1)
+    _interrupted = True
+    console.print("\n[bold yellow]⚠️  收到中断信号，完成当前轮次后退出...[/bold yellow]")
+
+
+def _generate_reports(all_records: List[Dict], stats: Dict, base_out: Path,
+                      person_manifest: Dict, photo_to_persons: Dict, output_format: str):
+    """从 CSV 读取全量记录并生成 JSON / HTML / 人物报表"""
+    csv_path = base_out.with_suffix(".csv")
+    all_records_for_export: List[Dict] = []
+    if csv_path.exists():
+        try:
+            df_existing = pd.read_csv(csv_path, encoding="utf-8-sig")
+            all_records_for_export = df_existing.to_dict("records")
+        except Exception:
+            pass
+    all_records_for_export.extend(all_records)
+    total_records = len(all_records_for_export)
+
+    if output_format in ["all", "json"] and all_records_for_export:
+        ReportGenerator.export_json(all_records_for_export, stats, base_out.with_suffix(".json"))
+    if output_format in ["all", "html"] and all_records_for_export:
+        ReportGenerator.export_html(all_records_for_export, stats, base_out.with_suffix(".html"))
+    if person_manifest:
+        PersonReportGenerator.export_person_csv(person_manifest, photo_to_persons, base_out)
+        PersonReportGenerator.export_person_json(person_manifest, photo_to_persons, base_out)
+        PersonReportGenerator.export_person_html(person_manifest, photo_to_persons, base_out)
+
+    return total_records
 
 SUPPORTED_EXTENSIONS = {
     ".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tiff", ".tif", ".heic", ".heif", ".gif"
@@ -1347,6 +1386,8 @@ CONFIG = {
     "face_cluster": True,
     # 人脸聚类余弦距离阈值 (越小归为同一人越严格)
     "face_threshold": 0.40,
+    # watch 模式下两次扫描之间的等待秒数
+    "watch_interval": 30,
 }
 
 
@@ -1357,7 +1398,14 @@ def main():
     )
     parser.add_argument("input_dir", type=str, nargs="?", default=None,
                         help="待分类的图片文件夹路径 (也可直接拖拽文件夹到 classify.sh 上)")
+    parser.add_argument("--watch", action="store_true",
+                        help="持续监控模式：处理完后自动重新扫描，发现新图片继续处理 (Ctrl+C 退出)")
+    parser.add_argument("--interval", type=int, default=30,
+                        help="持续监控模式下两次扫描之间的等待秒数")
     args = parser.parse_args()
+
+    c = CONFIG
+    c["watch_interval"] = args.interval
 
     # 支持从命令行传入目录，或读取 CONFIG 中的默认值
     input_path = Path(args.input_dir).resolve() if args.input_dir else None
@@ -1372,7 +1420,8 @@ def main():
         box=box.ROUNDED
     ))
 
-    c = CONFIG
+    # 注册 Ctrl+C 信号处理器（watch 模式下优雅退出）
+    signal.signal(signal.SIGINT, _handle_sigint)
 
     # 1. 解析分类体系
     if c["categories"] == "default":
@@ -1394,65 +1443,7 @@ def main():
             category_prompts[cat] = [f"一张{cat}的高清照片", f"{cat}的特写照片",
                                      f"主体为{cat}的图像", f"美丽的{cat}", f"{cat}画面", cat]
 
-    # 扫描图片（跳过已处理的）
-    scan_start = time.time()
-    script_dir = Path(__file__).resolve().parent
-    processed_paths = load_processed_state(script_dir)
-    console.print(f"[dim]正在扫描图片文件: {input_path}...[/dim]")
-
-    dir_count = [0]
-    found_count = [0]
-    skip_count = [0]
-
-    def on_dir_visited(count: int):
-        dir_count[0] = count
-
-    def on_file_found():
-        found_count[0] += 1
-
-    def on_file_skipped():
-        skip_count[0] += 1
-
-    console.print(f"[dim]正在扫描目录树: {input_path}...[/dim]")
-    with Progress(
-        SpinnerColumn(),
-        TextColumn("[progress.description]{task.description}"),
-        BarColumn(),
-        MofNCompleteColumn(),
-        "•",
-        TimeElapsedColumn(),
-        "• 已找到:",
-        TaskProgressColumn(),
-        console=console,
-    ) as progress:
-        scan_task = progress.add_task("[cyan]扫描图片文件...", total=None)
-
-        def progress_callback(d_count: int, root: str):
-            on_dir_visited(d_count)
-            progress.update(scan_task,
-                           description=f"[cyan]扫描图片文件[/cyan] 📂 {Path(root).relative_to(input_path)}")
-
-        image_paths = scan_images(input_path, recursive=c["recursive"],
-                                  skip_paths=processed_paths,
-                                  progress_callback=progress_callback)
-    total_images = len(image_paths)
-    scan_elapsed = time.time() - scan_start
-
-    if total_images == 0:
-        console.print(f"[bold yellow]提示:[/bold yellow] 该目录下没有新图片需要处理（已全部处理过或未找到图片）。")
-        sys.exit(0)
-
-    skipped = len(processed_paths)
-    cat_count = len(category_prompts)
-    console.print(
-        f"[bold green]✓ 扫描完成[/bold green] | 遍历 [cyan]{dir_count[0]}[/cyan] 个目录 | "
-        f"发现 [bold cyan]{total_images}[/bold cyan] 张新图片 "
-        f"（已跳过 [dim]{skipped}[/dim] 张已处理）"
-        f" | 耗时 [yellow]{scan_elapsed:.2f}s[/yellow]"
-    )
-    console.print(f"[dim]   ↳ 分类体系: {cat_count} 个类别 | Batch Size: {c['batch_size']} | Workers: {c['workers']}[/dim]")
-
-    # 3. 初始化通用分类器
+    # 初始化模型（仅加载一次，watch 模式下跨轮次复用）
     classifier = FastImageClassifier(
         model_name=c["model"],
         device=c["device"],
@@ -1460,7 +1451,6 @@ def main():
     )
     classifier.setup_categories(category_prompts)
 
-    # 4. 初始化人脸聚类管理器 (如果启用)
     face_manager: Optional[FaceClusterManager] = None
     if c["face_cluster"] and FACENET_AVAILABLE:
         face_manager = FaceClusterManager(
@@ -1468,135 +1458,96 @@ def main():
             distance_threshold=c["face_threshold"],
         )
 
-    # 5. 执行 CLIP 场景分类 (流式 CSV 写入，内存只保留摘要统计)
-    dataset = FastImageDataset(image_paths, transform=classifier.preprocess)
-    loader = DataLoader(
-        dataset,
-        batch_size=c["batch_size"],
-        shuffle=False,
-        num_workers=min(c["workers"], os.cpu_count() or 4),
-        collate_fn=safe_collate_fn,
-        pin_memory=(classifier.device == "cuda"),
-        prefetch_factor=max(1, c["batch_size"] // max(1, c["workers"])),
-        persistent_workers=(c["workers"] > 0),
-    )
+    # 多轮次累积数据（watch 模式跨轮次保留）
+    all_faces: List[Dict] = []       # 累积的人脸特征
+    pass_num = 0
 
-    category_counter: Dict[str, int] = {}
-    failed_count = 0
+    # ─── 主处理循环（watch 模式下重复执行）──────────────────────
+    while True:
+        pass_num += 1
+        _interrupted = False  # 每轮开始前重置中断标志
 
-    # 输出文件使用固定文件名（增量写入，不覆盖）
-    base_out = script_dir / "classification_report"
+        # 1. 扫描新图片
+        scan_start = time.time()
+        script_dir = Path(__file__).resolve().parent
+        processed_paths = load_processed_state(script_dir)
+        console.print(f"[dim]正在扫描图片文件: {input_path}...[/dim]")
 
-    # CSV 增量追加（已有文件则续写，否则新建）
-    csv_writer = StreamingCSVWriter(base_out.with_suffix(".csv"), append=True)
+        dir_count = [0]
+        def on_dir_visited(count: int):
+            dir_count[0] = count
 
-    # all_records 仅用于 JSON/HTML 导出（如需）
-    all_records: List[Dict] = []
+        console.print(f"[dim]正在扫描目录树: {input_path}...[/dim]")
+        with Progress(
+            SpinnerColumn(),
+            TextColumn("[progress.description]{task.description}"),
+            BarColumn(),
+            MofNCompleteColumn(),
+            "•",
+            TimeElapsedColumn(),
+            "• 已找到:",
+            TaskProgressColumn(),
+            console=console,
+        ) as progress:
+            scan_task = progress.add_task("[cyan]扫描图片文件...", total=None)
 
-    start_time = time.time()
+            def progress_callback(d_count: int, root: str):
+                on_dir_visited(d_count)
+                progress.update(scan_task,
+                               description=f"[cyan]扫描图片文件[/cyan] 📂 {Path(root).relative_to(input_path)}")
 
-    with Progress(
-        SpinnerColumn(),
-        TextColumn("[progress.description]{task.description}"),
-        BarColumn(),
-        TaskProgressColumn(),
-        MofNCompleteColumn(),
-        "•",
-        TimeElapsedColumn(),
-        "• 剩余:",
-        TimeRemainingColumn(),
-        console=console,
-    ) as progress:
-        task1 = progress.add_task("[cyan]Step 1/2: 批量识别场景类别...", total=total_images)
+            image_paths = scan_images(input_path, recursive=c["recursive"],
+                                      skip_paths=processed_paths,
+                                      progress_callback=progress_callback)
+        total_images = len(image_paths)
+        scan_elapsed = time.time() - scan_start
 
-        for tensors, paths, sizes, widths, heights, errors, failed_batch in loader:
-            for f_item in failed_batch:
-                f_path = f_item[1]
-                rel_path = _safe_relpath(f_path, script_dir)
-                row = {
-                    "文件名": Path(f_path).name,
-                    "主要分类": "读取失败",
-                    "最高置信度": "0%",
-                    "包含具体人物": "",
-                    "Top2分类": "", "Top2置信度": "",
-                    "Top3分类": "", "Top3置信度": "",
-                    "所有候选标签": "",
-                    "相对路径": rel_path,
-                    "绝对路径": f_path,
-                    "文件大小(KB)": f_item[2],
-                    "分辨率": "未知",
-                    "状态": f"Error: {f_item[5]}",
-                }
-                csv_writer.write_row(row)
-                all_records.append({
-                    **row,
-                    "confidence": 0.0,
-                    "predictions": [],
-                    "persons_present": [],
-                })
-                failed_count += 1
-                progress.advance(task1, 1)
-
-            if tensors is None or len(tensors) == 0:
+        if total_images == 0:
+            if args.watch:
+                console.print(f"[dim]第 {pass_num} 轮：未发现新图片，等待 {c.get('watch_interval', 30)}s...[/dim]")
+                time.sleep(c.get("watch_interval", 30))
                 continue
+            else:
+                console.print(f"[bold yellow]提示:[/bold yellow] 该目录下没有新图片需要处理（已全部处理过或未找到图片）。")
+                break
 
-            batch_predictions = classifier.classify_batch(
-                tensors,
-                top_k=c["top_k"],
-                threshold=c["threshold"],
-            )
+        skipped = len(processed_paths)
+        cat_count = len(category_prompts)
+        console.print(
+            f"[bold green]✓ 扫描完成[/bold green] | 遍历 [cyan]{dir_count[0]}[/cyan] 个目录 | "
+            f"发现 [bold cyan]{total_images}[/bold cyan] 张新图片 "
+            f"（已跳过 [dim]{skipped}[/dim] 张已处理）"
+            f" | 耗时 [yellow]{scan_elapsed:.2f}s[/yellow]"
+        )
+        console.print(f"[dim]   ↳ 分类体系: {cat_count} 个类别 | Batch Size: {c['batch_size']} | Workers: {c['workers']}[/dim]")
 
-            for i, res in enumerate(batch_predictions):
-                img_p = paths[i]
-                rel_p = _safe_relpath(img_p, script_dir)
-                primary_cat = res["primary_category"]
-                category_counter[primary_cat] = category_counter.get(primary_cat, 0) + 1
-                preds = res.get("predictions", [])
+        # 2. 执行 CLIP 场景分类 (流式 CSV 写入，内存只保留摘要统计)
+        dataset = FastImageDataset(image_paths, transform=classifier.preprocess)
+        loader = DataLoader(
+            dataset,
+            batch_size=c["batch_size"],
+            shuffle=False,
+            num_workers=min(c["workers"], os.cpu_count() or 4),
+            collate_fn=safe_collate_fn,
+            pin_memory=(classifier.device == "cuda"),
+            prefetch_factor=max(1, c["batch_size"] // max(1, c["workers"])),
+            persistent_workers=(c["workers"] > 0),
+        )
 
-                row = {
-                    "文件名": Path(img_p).name,
-                    "主要分类": primary_cat,
-                    "最高置信度": f"{res['confidence'] * 100:.1f}%",
-                    "包含具体人物": "",
-                    "Top2分类": preds[1]["category"] if len(preds) > 1 else "",
-                    "Top2置信度": f"{preds[1]['confidence'] * 100:.1f}%" if len(preds) > 1 else "",
-                    "Top3分类": preds[2]["category"] if len(preds) > 2 else "",
-                    "Top3置信度": f"{preds[2]['confidence'] * 100:.1f}%" if len(preds) > 2 else "",
-                    "所有候选标签": "; ".join([f"{p['category']}({p['confidence']*100:.0f}%)" for p in preds]),
-                    "相对路径": rel_p,
-                    "绝对路径": img_p,
-                    "文件大小(KB)": sizes[i],
-                    "分辨率": f"{widths[i]}x{heights[i]}" if widths[i] > 0 else "未知",
-                    "状态": "Success",
-                }
-                csv_writer.write_row(row)
+        category_counter: Dict[str, int] = {}
+        failed_count = 0
 
-                all_records.append({
-                    "filename": Path(img_p).name,
-                    "relative_path": rel_p,
-                    "absolute_path": img_p,
-                    "primary_category": primary_cat,
-                    "raw_top1_category": res["raw_top1_category"],
-                    "confidence": res["confidence"],
-                    "predictions": preds,
-                    "persons_present": [],
-                    "file_size_kb": sizes[i],
-                    "width": widths[i],
-                    "height": heights[i],
-                    "status": "Success",
-                })
+        # 输出文件使用固定文件名（增量写入，不覆盖）
+        base_out = script_dir / "classification_report"
 
-            progress.advance(task1, len(paths))
+        # CSV 增量追加（已有文件则续写，否则新建）
+        csv_writer = StreamingCSVWriter(base_out.with_suffix(".csv"), append=True)
 
-    csv_writer.close()
+        # all_records 仅用于 JSON/HTML 导出（如需）
+        all_records: List[Dict] = []
 
-    # 6. 执行具体人物人脸检测与聚类 (Step 2, 并行版)
-    person_manifest: Dict[str, Dict] = {}
-    photo_to_persons: Dict[str, List[str]] = defaultdict(list)
+        start_time = time.time()
 
-    if face_manager is not None:
-        face_worker_count = min(c["workers"], os.cpu_count() or 4)
-        console.print(f"[dim]↪ 已就绪: 人脸检测引擎 (MTCNN + FaceNet, {face_worker_count} 线程并行)[/dim]")
         with Progress(
             SpinnerColumn(),
             TextColumn("[progress.description]{task.description}"),
@@ -1605,153 +1556,231 @@ def main():
             MofNCompleteColumn(),
             "•",
             TimeElapsedColumn(),
+            "• 剩余:",
+            TimeRemainingColumn(),
             console=console,
         ) as progress:
-            task2 = progress.add_task("[magenta]Step 2/2: 人物长相检测与特征提取...", total=len(image_paths))
+            task1 = progress.add_task(
+                f"[cyan]{'轮次 ' + str(pass_num) + ': ' if args.watch else ''}Step 1/2: 批量识别场景类别...",
+                total=total_images)
 
-            with ThreadPoolExecutor(max_workers=face_worker_count) as executor:
-                futures = {
-                    executor.submit(face_manager.extract_faces_from_image, str(p)): p
-                    for p in image_paths
-                }
+            for tensors, paths, sizes, widths, heights, errors, failed_batch in loader:
+                for f_item in failed_batch:
+                    f_path = f_item[1]
+                    rel_path = _safe_relpath(f_path, script_dir)
+                    row = {
+                        "文件名": Path(f_path).name,
+                        "主要分类": "读取失败",
+                        "最高置信度": "0%",
+                        "包含具体人物": "",
+                        "Top2分类": "", "Top2置信度": "",
+                        "Top3分类": "", "Top3置信度": "",
+                        "所有候选标签": "",
+                        "相对路径": rel_path,
+                        "绝对路径": f_path,
+                        "文件大小(KB)": f_item[2],
+                        "分辨率": "未知",
+                        "状态": f"Error: {f_item[5]}",
+                    }
+                    csv_writer.write_row(row)
+                    all_records.append({
+                        **row,
+                        "confidence": 0.0,
+                        "predictions": [],
+                        "persons_present": [],
+                    })
+                    failed_count += 1
+                    progress.advance(task1, 1)
 
-                all_detected_faces = []
-                face_count = 0
-                for future in futures:
-                    faces = future.result()
-                    all_detected_faces.extend(faces)
-                    face_count += len(faces)
-                    progress.advance(task2, 1)
-                    progress.update(task2, description=f"[magenta]人物长相检测中... (已检测 {face_count} 张人脸)")
+                if tensors is None or len(tensors) == 0:
+                    continue
 
-        if all_detected_faces:
-            person_manifest, photo_to_persons = face_manager.cluster_faces(all_detected_faces)
-            # 将人物识别结果回填到综合记录中
-            for rec in all_records:
-                # 兼容 CSV 中文字段名和内部英文字段名
-                abs_p = rec.get("absolute_path") or rec.get("绝对路径", "")
-                if abs_p and abs_p in photo_to_persons:
-                    rec["persons_present"] = photo_to_persons[abs_p]
+                batch_predictions = classifier.classify_batch(
+                    tensors,
+                    top_k=c["top_k"],
+                    threshold=c["threshold"],
+                )
 
-    elapsed = time.time() - start_time
-    fps = total_images / max(elapsed, 0.001)
+                for i, res in enumerate(batch_predictions):
+                    img_p = paths[i]
+                    rel_p = _safe_relpath(img_p, script_dir)
+                    primary_cat = res["primary_category"]
+                    category_counter[primary_cat] = category_counter.get(primary_cat, 0) + 1
+                    preds = res.get("predictions", [])
 
-    # 打印统计表格
-    console.print()
-    table = Table(title="📊 综合场景分类统计", box=box.ROUNDED)
-    table.add_column("场景类别", style="cyan", justify="left")
-    table.add_column("图片数量", style="magenta", justify="right")
-    table.add_column("占比", style="green", justify="right")
+                    row = {
+                        "文件名": Path(img_p).name,
+                        "主要分类": primary_cat,
+                        "最高置信度": f"{res['confidence'] * 100:.1f}%",
+                        "包含具体人物": "",
+                        "Top2分类": preds[1]["category"] if len(preds) > 1 else "",
+                        "Top2置信度": f"{preds[1]['confidence'] * 100:.1f}%" if len(preds) > 1 else "",
+                        "Top3分类": preds[2]["category"] if len(preds) > 2 else "",
+                        "Top3置信度": f"{preds[2]['confidence'] * 100:.1f}%" if len(preds) > 2 else "",
+                        "所有候选标签": "; ".join([f"{p['category']}({p['confidence']*100:.0f}%)" for p in preds]),
+                        "相对路径": rel_p,
+                        "绝对路径": img_p,
+                        "文件大小(KB)": sizes[i],
+                        "分辨率": f"{widths[i]}x{heights[i]}" if widths[i] > 0 else "未知",
+                        "状态": "Success",
+                    }
+                    csv_writer.write_row(row)
 
-    for cat, count in sorted(category_counter.items(), key=lambda x: x[1], reverse=True):
-        ratio = f"{(count / max(total_images, 1)) * 100:.1f}%"
-        table.add_row(cat, str(count), ratio)
+                    all_records.append({
+                        "filename": Path(img_p).name,
+                        "relative_path": rel_p,
+                        "absolute_path": img_p,
+                        "primary_category": primary_cat,
+                        "raw_top1_category": res["raw_top1_category"],
+                        "confidence": res["confidence"],
+                        "predictions": preds,
+                        "persons_present": [],
+                        "file_size_kb": sizes[i],
+                        "width": widths[i],
+                        "height": heights[i],
+                        "status": "Success",
+                    })
 
-    console.print(table)
+                progress.advance(task1, len(paths))
 
-    if person_manifest:
-        p_table = Table(title="👥 独立人物聚类统计 (Top 10)", box=box.ROUNDED)
-        p_table.add_column("人物编号", style="yellow", justify="left")
-        p_table.add_column("出现照片数量", style="cyan", justify="right")
-        p_table.add_column("代表照片", style="dim", justify="left")
+        csv_writer.close()
 
-        for pid, pdata in list(person_manifest.items())[:10]:
-            p_table.add_row(pid, str(pdata["photo_count"]), Path(pdata["representative_photo"]).name)
-        console.print(p_table)
+        # 3. 执行人脸检测与聚类 (Step 2)
+        person_manifest: Dict[str, Dict] = {}
+        photo_to_persons: Dict[str, List[str]] = defaultdict(list)
 
-    console.print(f"[bold green]✨ 完成![/bold green] 共处理 [bold]{total_images}[/bold] 张图片 | 总耗时: [bold yellow]{elapsed:.2f}s[/bold yellow] | 吞吐速度: [bold cyan]{fps:.1f} 张/秒 (FPS)[/bold cyan]")
+        if face_manager is not None:
+            face_worker_count = min(c["workers"], os.cpu_count() or 4)
+            with Progress(
+                SpinnerColumn(),
+                TextColumn("[progress.description]{task.description}"),
+                BarColumn(),
+                TaskProgressColumn(),
+                MofNCompleteColumn(),
+                "•",
+                TimeElapsedColumn(),
+                console=console,
+            ) as progress:
+                task2 = progress.add_task("[magenta]Step 2/2: 人物长相检测与特征提取...", total=len(image_paths))
 
-    # 汇总统计
-    stats = {
-        "total_scanned": total_images,
-        "total_success": total_images - failed_count,
-        "total_failed": failed_count,
-        "elapsed_seconds": round(elapsed, 2),
-        "fps": round(fps, 1),
-        "input_directory": str(input_path),
-        "categories_used": list(category_prompts.keys()),
-        "category_distribution": category_counter,
-        "unique_persons_found": len(person_manifest)
-    }
+                with ThreadPoolExecutor(max_workers=face_worker_count) as executor:
+                    futures = {
+                        executor.submit(face_manager.extract_faces_from_image, str(p)): p
+                        for p in image_paths
+                    }
 
-    # 从 CSV 读取全量记录（历史 + 本次），用于生成 JSON/HTML
-    all_records_for_export: List[Dict] = []
-    csv_path = base_out.with_suffix(".csv")
-    if csv_path.exists():
-        try:
-            df_existing = pd.read_csv(csv_path, encoding="utf-8-sig")
-            all_records_for_export = df_existing.to_dict("records")
-        except Exception:
-            pass
+                    detected = []
+                    face_count = 0
+                    for future in futures:
+                        faces = future.result()
+                        detected.extend(faces)
+                        face_count += len(faces)
+                        progress.advance(task2, 1)
+                        progress.update(task2, description=f"[magenta]人物长相检测中... (已检测 {face_count} 张人脸)")
 
-    # 将本次新增记录追加到全量列表（CSV 已写入，这里只是合并给 JSON/HTML 用）
-    # CSV 字段到内部 dict 的映射
-    csv_fields_map = {k: k for k in CSV_FIELDS}
-    all_records_for_export.extend(all_records)
+            # 累积所有人脸特征并重新聚类
+            all_faces.extend(detected)
+            if all_faces:
+                person_manifest, photo_to_persons = face_manager.cluster_faces(all_faces)
+                # 将人物识别结果回填到综合记录中
+                for rec in all_records:
+                    abs_p = rec.get("absolute_path") or rec.get("绝对路径", "")
+                    if abs_p and abs_p in photo_to_persons:
+                        rec["persons_present"] = photo_to_persons[abs_p]
 
-    total_records = len(all_records_for_export)
-    console.print(f"[dim]   ↳ 正在生成报表文件（基于 {total_records} 条记录）...[/dim]")
+        # 4. 生成报表
+        elapsed = time.time() - start_time
+        fps = total_images / max(elapsed, 0.001)
 
-    # B. 导出 JSON
-    if c["output_format"] in ["all", "json"] and all_records_for_export:
-        console.print(f"[dim]   ↳ 生成 JSON...[/dim]")
-        ReportGenerator.export_json(all_records_for_export, stats, base_out.with_suffix(".json"))
+        console.print()
+        table = Table(title="📊 综合场景分类统计", box=box.ROUNDED)
+        table.add_column("场景类别", style="cyan", justify="left")
+        table.add_column("图片数量", style="magenta", justify="right")
+        table.add_column("占比", style="green", justify="right")
 
-    # C. 导出 HTML 综合画廊
-    if c["output_format"] in ["all", "html"] and all_records_for_export:
-        console.print(f"[dim]   ↳ 生成 HTML 综合画廊...[/dim]")
-        ReportGenerator.export_html(all_records_for_export, stats, base_out.with_suffix(".html"))
+        for cat, count in sorted(category_counter.items(), key=lambda x: x[1], reverse=True):
+            ratio = f"{(count / max(total_images, 1)) * 100:.1f}%"
+            table.add_row(cat, str(count), ratio)
 
-    # D. 导出独立人物清单与专属画廊
-    if person_manifest:
-        console.print(f"[dim]   ↳ 生成人物专项报表（{len(person_manifest)} 人）...[/dim]")
-        PersonReportGenerator.export_person_csv(person_manifest, photo_to_persons, base_out)
-        PersonReportGenerator.export_person_json(person_manifest, photo_to_persons, base_out)
-        PersonReportGenerator.export_person_html(person_manifest, photo_to_persons, base_out)
+        console.print(table)
 
-    # 保存处理状态（记录所有已处理文件的路径）
-    all_processed = processed_paths | {str(p.resolve()) for p in image_paths}
-    save_processed_state(script_dir, all_processed)
-    skipped_total = len(all_processed) - len(image_paths)
-    console.print(f"[dim]已处理记录已保存 ([cyan]{len(image_paths)}[/cyan] 张新图，共 [cyan]{len(all_processed)}[/cyan] 张累计)[/dim]")
+        if person_manifest:
+            p_table = Table(title="👥 独立人物聚类统计 (Top 10)", box=box.ROUNDED)
+            p_table.add_column("人物编号", style="yellow", justify="left")
+            p_table.add_column("出现照片数量", style="cyan", justify="right")
+            p_table.add_column("代表照片", style="dim", justify="left")
 
-    # 系统资源摘要
-    console.print()
-    if HAS_PSUTIL:
-        mem = psutil.virtual_memory()
-        console.print(
-            f"[dim]💻 系统内存: {mem.percent}% 已用 ({mem.used // (1024**2)} MB / {mem.total // (1024**2)} MB)"
-            + (f" | 交换区: {psutil.swap_memory().percent}%" if psutil.swap_memory().total > 0 else "")
-        )
-    if torch.cuda.is_available():
-        try:
-            alloc = torch.cuda.memory_allocated() / (1024**2)
-            reserved = torch.cuda.memory_reserved() / (1024**2)
-            console.print(f"[dim]🎮 CUDA 显存: 已分配 {alloc:.0f} MB | 已预留 {reserved:.0f} MB[/dim]")
-        except Exception:
-            pass
-    elif torch.backends.mps.is_available():
-        try:
-            mem_mb = torch.mps.get_memory_info()[0] / (1024**2)
-            console.print(f"[dim]🍎 MPS 内存: {mem_mb:.0f} MB 当前使用[/dim]")
-        except Exception:
-            pass
+            for pid, pdata in list(person_manifest.items())[:10]:
+                p_table.add_row(pid, str(pdata["photo_count"]), Path(pdata["representative_photo"]).name)
+            console.print(p_table)
 
-    # 最终总结
-    failed_pct = (failed_count / max(total_images, 1)) * 100
-    face_pct = (len(set(p for p_list in photo_to_persons.values() for p in p_list)) / max(total_images - failed_count, 1)) * 100 if total_images > failed_count else 0
-    status_icon = "✅" if failed_pct < 5 else ("⚠️" if failed_pct < 20 else "❌")
+        console.print(f"[bold green]✨ 完成![/bold green] 共处理 [bold]{total_images}[/bold] 张图片 | 总耗时: [bold yellow]{elapsed:.2f}s[/bold yellow] | 吞吐速度: [bold cyan]{fps:.1f} 张/秒 (FPS)[/bold cyan]")
 
-    console.print()
-    console.print(Panel(
-        f"{status_icon} [bold green]处理完成[/bold green]\n\n"
-        f"  图片总数: [bold cyan]{total_images}[/bold cyan] | 成功: [green]{total_images - failed_count}[/green] | 失败: [red]{failed_count}[/red] ({failed_pct:.1f}%)\n"
-        f"  含人脸照片: [bold cyan]{len(set(p for p_list in photo_to_persons.values() for p in p_list))}[/bold cyan] 张 ({face_pct:.1f}%)\n"
-        + (f"  识别独立人物: [bold cyan]{len(person_manifest)}[/bold cyan] 人\n" if person_manifest else "") +
-        f"  总耗时: [bold yellow]{elapsed:.2f}s[/bold yellow] | 速度: [bold cyan]{fps:.1f} 张/秒[/bold cyan]",
-        title="[bold]最终报告[/bold]",
-        box=box.ROUNDED,
-    ))
+        stats = {
+            "total_scanned": total_images,
+            "total_success": total_images - failed_count,
+            "total_failed": failed_count,
+            "elapsed_seconds": round(elapsed, 2),
+            "fps": round(fps, 1),
+            "input_directory": str(input_path),
+            "categories_used": list(category_prompts.keys()),
+            "category_distribution": category_counter,
+            "unique_persons_found": len(person_manifest)
+        }
+
+        total_records = _generate_reports(all_records, stats, base_out,
+                                          person_manifest, photo_to_persons, c["output_format"])
+
+        # 保存处理状态
+        all_processed = processed_paths | {str(p.resolve()) for p in image_paths}
+        save_processed_state(script_dir, all_processed)
+        console.print(f"[dim]已处理记录已保存 ([cyan]{len(image_paths)}[/cyan] 张新图，共 [cyan]{len(all_processed)}[/cyan] 张累计，报表 {total_records} 条)[/dim]")
+
+        # 系统资源摘要
+        console.print()
+        if HAS_PSUTIL:
+            mem = psutil.virtual_memory()
+            console.print(f"[dim]💻 系统内存: {mem.percent}% 已用 ({mem.used // (1024**2)} MB / {mem.total // (1024**2)} MB)[/dim]")
+        if torch.cuda.is_available():
+            try:
+                alloc = torch.cuda.memory_allocated() / (1024**2)
+                console.print(f"[dim]🎮 CUDA 显存: {alloc:.0f} MB[/dim]")
+            except Exception:
+                pass
+        elif torch.backends.mps.is_available():
+            try:
+                mem_mb = torch.mps.get_memory_info()[0] / (1024**2)
+                console.print(f"[dim]🍎 MPS 内存: {mem_mb:.0f} MB 当前使用[/dim]")
+            except Exception:
+                pass
+
+        # 最终总结
+        failed_pct = (failed_count / max(total_images, 1)) * 100
+        unique_face_photos = len(set(p for p_list in photo_to_persons.values() for p in p_list))
+        face_pct = (unique_face_photos / max(total_images - failed_count, 1)) * 100 if total_images > failed_count else 0
+        status_icon = "✅" if failed_pct < 5 else ("⚠️" if failed_pct < 20 else "❌")
+
+        console.print()
+        console.print(Panel(
+            f"{status_icon} [bold green]处理完成[/bold green]\n\n"
+            f"  图片总数: [bold cyan]{total_images}[/bold cyan] | 成功: [green]{total_images - failed_count}[/green] | 失败: [red]{failed_count}[/red] ({failed_pct:.1f}%)\n"
+            f"  含人脸照片: [bold cyan]{unique_face_photos}[/bold cyan] 张 ({face_pct:.1f}%)\n"
+            + (f"  识别独立人物: [bold cyan]{len(person_manifest)}[/bold cyan] 人\n" if person_manifest else "") +
+            f"  总耗时: [bold yellow]{elapsed:.2f}s[/bold yellow] | 速度: [bold cyan]{fps:.1f} 张/秒[/bold cyan]",
+            title=f"[bold]{'第 ' + str(pass_num) + ' 轮 ' if args.watch else ''}最终报告[/bold]",
+            box=box.ROUNDED,
+        ))
+
+        # watch 模式：等待后继续下一轮
+        if args.watch:
+            interval = c.get("watch_interval", 30)
+            console.print(f"[dim]⏰ 下次扫描在 {interval}s 后（Ctrl+C 退出）...[/dim]")
+            try:
+                time.sleep(interval)
+            except KeyboardInterrupt:
+                break
+        else:
+            break  # 非 watch 模式，单次执行后退出
 
 
 if __name__ == "__main__":
