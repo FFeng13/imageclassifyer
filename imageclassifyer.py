@@ -1628,8 +1628,9 @@ def main():
             person_manifest, photo_to_persons = face_manager.cluster_faces(all_detected_faces)
             # 将人物识别结果回填到综合记录中
             for rec in all_records:
-                abs_p = rec["absolute_path"]
-                if abs_p in photo_to_persons:
+                # 兼容 CSV 中文字段名和内部英文字段名
+                abs_p = rec.get("absolute_path") or rec.get("绝对路径", "")
+                if abs_p and abs_p in photo_to_persons:
                     rec["persons_present"] = photo_to_persons[abs_p]
 
     elapsed = time.time() - start_time
