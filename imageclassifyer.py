@@ -1387,7 +1387,7 @@ CONFIG = {
     # 人脸聚类余弦距离阈值 (越小归为同一人越严格)
     "face_threshold": 0.40,
     # watch 模式下两次扫描之间的等待秒数
-    "watch_interval": 30,
+    "watch_interval": 180,
 }
 
 
@@ -1402,7 +1402,7 @@ def main():
                         help="持续监控模式：处理完后自动重新扫描，发现新图片继续处理 (默认开启)")
     parser.add_argument("--no-watch", dest="watch", action="store_false",
                         help="单次模式：处理完当前图片后退出，不持续监控")
-    parser.add_argument("--interval", type=int, default=30,
+    parser.add_argument("--interval", type=int, default=180,
                         help="持续监控模式下两次扫描之间的等待秒数")
     args = parser.parse_args()
 
@@ -1462,24 +1462,23 @@ def main():
             distance_threshold=c["face_threshold"],
         )
 
-    # 多轮次累积数据（watch 模式跨轮次保留）
-    all_faces: List[Dict] = []       # 累积的人脸特征
     pass_num = 0
+    dir_count = [0]
+
+    def on_dir_visited(count: int):
+        dir_count[0] = count
 
     # ─── 主处理循环（watch 模式下重复执行）──────────────────────
     while True:
         pass_num += 1
         _interrupted = False  # 每轮开始前重置中断标志
+        dir_count[0] = 0
 
         # 1. 扫描新图片
         scan_start = time.time()
         script_dir = Path(__file__).resolve().parent
         processed_paths = load_processed_state(script_dir)
         console.print(f"[dim]正在扫描图片文件: {input_path}...[/dim]")
-
-        dir_count = [0]
-        def on_dir_visited(count: int):
-            dir_count[0] = count
 
         console.print(f"[dim]正在扫描目录树: {input_path}...[/dim]")
         with Progress(
@@ -1508,8 +1507,8 @@ def main():
 
         if total_images == 0:
             if args.watch:
-                console.print(f"[dim]第 {pass_num} 轮：未发现新图片，等待 {c.get('watch_interval', 30)}s...[/dim]")
-                time.sleep(c.get("watch_interval", 30))
+                console.print(f"[dim]第 {pass_num} 轮：未发现新图片，等待 {c['watch_interval']}s...[/dim]")
+                time.sleep(c["watch_interval"])
                 continue
             else:
                 console.print(f"[bold yellow]提示:[/bold yellow] 该目录下没有新图片需要处理（已全部处理过或未找到图片）。")
@@ -1569,6 +1568,8 @@ def main():
                 total=total_images)
 
             for tensors, paths, sizes, widths, heights, errors, failed_batch in loader:
+                if _interrupted:
+                    break
                 for f_item in failed_batch:
                     f_path = f_item[1]
                     rel_path = _safe_relpath(f_path, script_dir)
@@ -1649,6 +1650,13 @@ def main():
 
         csv_writer.close()
 
+        if _interrupted:
+            console.print("[yellow]轮次被中断，跳过人脸检测...[/yellow]")
+            # 仍需保存已处理状态
+            all_processed = processed_paths | {str(p.resolve()) for p in image_paths}
+            save_processed_state(script_dir, all_processed)
+            break
+
         # 3. 执行人脸检测与聚类 (Step 2)
         person_manifest: Dict[str, Dict] = {}
         photo_to_persons: Dict[str, List[str]] = defaultdict(list)
@@ -1676,16 +1684,18 @@ def main():
                     detected = []
                     face_count = 0
                     for future in futures:
+                        if _interrupted:
+                            future.cancel()
+                            break
                         faces = future.result()
                         detected.extend(faces)
                         face_count += len(faces)
                         progress.advance(task2, 1)
                         progress.update(task2, description=f"[magenta]人物长相检测中... (已检测 {face_count} 张人脸)")
 
-            # 累积所有人脸特征并重新聚类
-            all_faces.extend(detected)
-            if all_faces:
-                person_manifest, photo_to_persons = face_manager.cluster_faces(all_faces)
+            # 聚类仅用当前轮次的 faces（跨轮次累积会导致 O(n²) OOM）
+            if detected:
+                person_manifest, photo_to_persons = face_manager.cluster_faces(detected)
                 # 将人物识别结果回填到综合记录中
                 for rec in all_records:
                     abs_p = rec.get("absolute_path") or rec.get("绝对路径", "")
@@ -1777,7 +1787,7 @@ def main():
 
         # watch 模式：等待后继续下一轮
         if args.watch:
-            interval = c.get("watch_interval", 30)
+            interval = c["watch_interval"]
             console.print(f"[dim]⏰ 下次扫描在 {interval}s 后（Ctrl+C 退出）...[/dim]")
             try:
                 time.sleep(interval)
