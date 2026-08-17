@@ -1396,7 +1396,7 @@ def main():
     found_count = [0]
     skip_count = [0]
 
-    def on_dir_visited(count: int, root: str):
+    def on_dir_visited(count: int):
         dir_count[0] = count
 
     def on_file_found():
