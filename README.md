@@ -11,13 +11,14 @@
 **把图片文件夹拖到 `classify.sh` 上，或者在终端运行：**
 
 ```bash
+# 默认持续监控（处理完自动重新扫描，新图片自动分类，Ctrl+C 退出）
 ./classify.sh /path/to/your/photos
 
-# 持续监控模式（处理完自动重新扫描，新图片自动分类，Ctrl+C 退出）
-./classify.sh /path/to/your/photos --watch
+# 单次执行（处理完当前图片后退出）
+./classify.sh /path/to/your/photos --no-watch
 
 # 自定义扫描间隔（默认 30 秒）
-./classify.sh /path/to/your/photos --watch --interval 60
+./classify.sh /path/to/your/photos --interval 60
 ```
 
 所有参数都已写在 `imageclassifyer.py` 顶部的 `CONFIG` 字典里，需要改的时候直接编辑那个字典。
@@ -59,12 +60,12 @@ Top3分类 | Top3置信度 | 所有候选标签 | 相对路径 | 绝对路径 | 
 
 ---
 
-## 🔄 持续监控模式 (`--watch`)
+## 🔄 持续监控模式（默认开启）
 
-如果你会持续不断地往目标目录下载新图片，使用 `--watch` 模式让脚本自动持续处理：
+脚本默认以持续监控模式运行，适合会持续不断往目录下载新图片的场景：
 
 ```bash
-./classify.sh /path/to/your/photos --watch
+./classify.sh /path/to/your/photos
 ```
 
 **行为：**
@@ -75,11 +76,17 @@ Top3分类 | Top3置信度 | 所有候选标签 | 相对路径 | 绝对路径 | 
 - `Ctrl+C` 完成当前轮次后优雅退出（不丢失进度）
 - 连按两次 `Ctrl+C` 强制退出
 
+**单次执行（不监控）：**
+
+```bash
+./classify.sh /path/to/your/photos --no-watch
+```
+
 **自定义间隔：**
 
 ```bash
 # 每 60 秒扫描一次（默认 30 秒）
-./classify.sh /path/to/your/photos --watch --interval 60
+./classify.sh /path/to/your/photos --interval 60
 ```
 
 ---

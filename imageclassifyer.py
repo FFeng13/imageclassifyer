@@ -1398,8 +1398,10 @@ def main():
     )
     parser.add_argument("input_dir", type=str, nargs="?", default=None,
                         help="待分类的图片文件夹路径 (也可直接拖拽文件夹到 classify.sh 上)")
-    parser.add_argument("--watch", action="store_true",
-                        help="持续监控模式：处理完后自动重新扫描，发现新图片继续处理 (Ctrl+C 退出)")
+    parser.add_argument("--watch", action="store_true", default=True,
+                        help="持续监控模式：处理完后自动重新扫描，发现新图片继续处理 (默认开启)")
+    parser.add_argument("--no-watch", dest="watch", action="store_false",
+                        help="单次模式：处理完当前图片后退出，不持续监控")
     parser.add_argument("--interval", type=int, default=30,
                         help="持续监控模式下两次扫描之间的等待秒数")
     args = parser.parse_args()
@@ -1414,9 +1416,11 @@ def main():
         console.print("  示例: ./classify.sh /path/to/your/photos")
         sys.exit(1)
 
+    watch_tag = "[bold green]🔄 持续监控模式[/bold green]" if args.watch else "[dim]单次执行模式[/dim]"
     console.print(Panel.fit(
         "[bold cyan]⚡ 批量图片与具体人物识别分类器[/bold cyan]\n"
-        "[dim]场景多模态分类 + 人物长相自动聚类编号 · 独立人物清单 · 零文件变动[/dim]",
+        "[dim]场景多模态分类 + 人物长相自动聚类编号 · 独立人物清单 · 零文件变动[/dim]\n"
+        f"  {watch_tag}  |  间隔: {args.interval}s",
         box=box.ROUNDED
     ))
 
