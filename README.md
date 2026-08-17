@@ -17,7 +17,7 @@
 # 单次执行（处理完当前图片后退出）
 ./classify.sh /path/to/your/photos --no-watch
 
-# 自定义扫描间隔（默认 30 秒）
+# 自定义扫描间隔（默认 180 秒）
 ./classify.sh /path/to/your/photos --interval 60
 ```
 
@@ -85,7 +85,7 @@ Top3分类 | Top3置信度 | 所有候选标签 | 相对路径 | 绝对路径 | 
 **自定义间隔：**
 
 ```bash
-# 每 60 秒扫描一次（默认 30 秒）
+# 每 60 秒扫描一次（默认 180 秒）
 ./classify.sh /path/to/your/photos --interval 60
 ```
 
@@ -108,7 +108,7 @@ CONFIG = {
     "model": "ViT-B-16",            # 模型规格
     "face_cluster": True,           # 是否开启人脸聚类
     "face_threshold": 0.40,         # 人脸聚类阈值
-    "watch_interval": 30,           # watch 模式扫描间隔（秒）
+    "watch_interval": 180,          # watch 模式扫描间隔（秒）
 }
 ```
 
