@@ -28,6 +28,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
+from report_html_safety import HTML_ESCAPE_JS, json_for_inline_script, local_file_uri
+
 import numpy as np
 import pandas as pd
 from PIL import Image, ImageOps
@@ -576,7 +578,19 @@ class PersonReportGenerator:
     def export_person_html(person_manifest: Dict[str, Dict], photo_to_persons: Dict[str, List[str]], base_path: Path):
         """生成专属人物相册可视化网页报告 (类似 Apple Photos 人物相册)"""
         html_path = base_path.with_name(base_path.stem + "_person_gallery.html")
-        persons_json = json.dumps(list(person_manifest.values()), ensure_ascii=False)
+        html_persons = []
+        for person in person_manifest.values():
+            html_persons.append({
+                "person_id": person["person_id"],
+                "display_name": person["display_name"],
+                "photo_count": person["photo_count"],
+                "avatar_b64": person["avatar_b64"],
+                "photos": [
+                    {"filename": Path(photo_path).name, "file_uri": local_file_uri(photo_path)}
+                    for photo_path in person["photos"]
+                ],
+            })
+        persons_json = json_for_inline_script(html_persons)
 
         html_content = f"""<!DOCTYPE html>
 <html lang="zh-CN">
@@ -733,7 +747,7 @@ class PersonReportGenerator:
                 共识别出 {len(person_manifest)} 个独立人物 · 双击人物名称可直接在网页上改名并导出映射
             </p>
         </div>
-        <button class="header-btn" onclick="exportRenamedMap()">💾 导出人物重命名映射表</button>
+        <button class="header-btn" id="exportRenamedMap">💾 导出人物重命名映射表</button>
     </header>
 
     <div class="section-title">选择人物卡片查看其所有照片：</div>
@@ -746,9 +760,10 @@ class PersonReportGenerator:
     <div class="gallery-grid" id="galleryGrid"></div>
 
     <script>
+        {HTML_ESCAPE_JS}
         const persons = {persons_json};
         let selectedPersonId = persons.length > 0 ? persons[0].person_id : null;
-        const nameOverrides = {{}};
+        const nameOverrides = Object.create(null);
 
         const avatarsGrid = document.getElementById("avatarsGrid");
         const galleryGrid = document.getElementById("galleryGrid");
@@ -757,20 +772,26 @@ class PersonReportGenerator:
 
         function renderAvatars() {{
             avatarsGrid.innerHTML = persons.map(p => {{
-                const dispName = nameOverrides[p.person_id] || p.display_name;
+                const dispName = String(nameOverrides[p.person_id] || p.display_name || "");
+                const personId = escapeHtml(p.person_id);
+                const safeAvatar = typeof p.avatar_b64 === "string"
+                    && p.avatar_b64.startsWith("data:image/jpeg;base64,")
+                    ? p.avatar_b64
+                    : "";
                 const isActive = p.person_id === selectedPersonId ? "active" : "";
                 return `
-                    <div class="avatar-card ${{isActive}}" onclick="selectPerson('${{p.person_id}}')" ondblclick="startRename(event, '${{p.person_id}}')">
-                        <img class="avatar-img" src="${{p.avatar_b64}}" alt="${{p.person_id}}">
-                        <span class="person-id" id="name-${{p.person_id}}">${{dispName}}</span>
-                        <input class="rename-input" id="input-${{p.person_id}}" value="${{dispName}}" onblur="finishRename('${{p.person_id}}')" onkeydown="if(event.key==='Enter') this.blur();">
-                        <span class="person-count">${{p.photo_count}} 张</span>
+                    <div class="avatar-card ${{isActive}}" data-person-id="${{personId}}">
+                        <img class="avatar-img" src="${{escapeHtml(safeAvatar)}}" alt="${{personId}}">
+                        <span class="person-id" id="name-${{personId}}">${{escapeHtml(dispName)}}</span>
+                        <input class="rename-input" id="input-${{personId}}" data-person-id="${{personId}}" value="${{escapeHtml(dispName)}}">
+                        <span class="person-count">${{escapeHtml(p.photo_count)}} 张</span>
                     </div>
                 `;
             }}).join("");
         }}
 
         window.selectPerson = function(pid) {{
+            if (selectedPersonId === pid) return;
             selectedPersonId = pid;
             renderAvatars();
             renderGallery();
@@ -780,6 +801,7 @@ class PersonReportGenerator:
             event.stopPropagation();
             const span = document.getElementById("name-" + pid);
             const input = document.getElementById("input-" + pid);
+            if (!span || !input) return;
             span.style.display = "none";
             input.style.display = "block";
             input.focus();
@@ -789,6 +811,7 @@ class PersonReportGenerator:
         window.finishRename = function(pid) {{
             const span = document.getElementById("name-" + pid);
             const input = document.getElementById("input-" + pid);
+            if (!span || !input) return;
             const val = input.value.trim();
             if (val) {{
                 nameOverrides[pid] = val;
@@ -799,6 +822,31 @@ class PersonReportGenerator:
             renderGallery();
         }};
 
+        avatarsGrid.addEventListener("click", (event) => {{
+            const target = event.target instanceof Element ? event.target : null;
+            const card = target && target.closest(".avatar-card[data-person-id]");
+            if (!card || (target && target.closest(".rename-input"))) return;
+            window.selectPerson(card.dataset.personId);
+        }});
+        avatarsGrid.addEventListener("dblclick", (event) => {{
+            const target = event.target instanceof Element ? event.target : null;
+            const card = target && target.closest(".avatar-card[data-person-id]");
+            if (!card || (target && target.closest(".rename-input"))) return;
+            window.startRename(event, card.dataset.personId);
+        }});
+        avatarsGrid.addEventListener("focusout", (event) => {{
+            if (event.target instanceof HTMLInputElement && event.target.matches(".rename-input")) {{
+                window.finishRename(event.target.dataset.personId);
+            }}
+        }});
+        avatarsGrid.addEventListener("keydown", (event) => {{
+            if (event.target instanceof HTMLInputElement
+                && event.target.matches(".rename-input")
+                && event.key === "Enter") {{
+                event.target.blur();
+            }}
+        }});
+
         function renderGallery() {{
             const person = persons.find(p => p.person_id === selectedPersonId);
             if (!person) return;
@@ -807,22 +855,24 @@ class PersonReportGenerator:
             titleElem.textContent = `人物: ${{dispName}} (${{person.person_id}})`;
             countElem.textContent = `共 ${{person.photos.length}} 张照片`;
 
-            galleryGrid.innerHTML = person.photos.map(photoPath => {{
-                const filename = photoPath.split("/").pop();
-                const fileUrl = "file://" + encodeURI(photoPath);
+            galleryGrid.innerHTML = person.photos.map(photo => {{
+                const filename = String(photo.filename || "");
+                const fileUrl = typeof photo.file_uri === "string" && photo.file_uri.startsWith("file:")
+                    ? photo.file_uri
+                    : "";
                 return `
                     <div class="photo-card">
                         <div class="photo-img-wrap">
-                            <img src="${{fileUrl}}" loading="lazy" alt="${{filename}}">
+                            <img src="${{escapeHtml(fileUrl)}}" loading="lazy" alt="${{escapeHtml(filename)}}">
                         </div>
-                        <div class="photo-footer" title="${{photoPath}}">${{filename}}</div>
+                        <div class="photo-footer" title="${{escapeHtml(filename)}}">${{escapeHtml(filename)}}</div>
                     </div>
                 `;
             }}).join("");
         }}
 
         window.exportRenamedMap = function() {{
-            const mapping = {{}};
+            const mapping = Object.create(null);
             persons.forEach(p => {{
                 mapping[p.person_id] = nameOverrides[p.person_id] || p.display_name;
             }});
@@ -833,6 +883,7 @@ class PersonReportGenerator:
             a.download = "person_names_mapping.json";
             a.click();
         }};
+        document.getElementById("exportRenamedMap").addEventListener("click", window.exportRenamedMap);
 
         renderAvatars();
         renderGallery();
@@ -892,8 +943,14 @@ class ReportGenerator:
     def export_html(records: List[Dict], stats: Dict, output_path: Path):
         category_counts = stats.get("category_distribution", {})
         sorted_categories = sorted(category_counts.items(), key=lambda x: x[1], reverse=True)
-        json_data = json.dumps(records, ensure_ascii=False)
-        categories_json = json.dumps([cat for cat, _ in sorted_categories], ensure_ascii=False)
+        html_records = []
+        for record in records:
+            html_record = dict(record)
+            absolute_path = html_record.pop("absolute_path")
+            html_record["file_uri"] = local_file_uri(absolute_path)
+            html_records.append(html_record)
+        json_data = json_for_inline_script(html_records)
+        categories_json = json_for_inline_script([cat for cat, _ in sorted_categories])
 
         html_content = f"""<!DOCTYPE html>
 <html lang="zh-CN">
@@ -1126,6 +1183,7 @@ class ReportGenerator:
     <div id="no-results" style="display: none;">未找到匹配的图片记录</div>
 
     <script>
+        {HTML_ESCAPE_JS}
         const allRecords = {json_data};
         const allCategories = {categories_json};
         let currentCategory = "全部";
@@ -1137,14 +1195,15 @@ class ReportGenerator:
         const searchBox = document.getElementById("searchBox");
         const noResults = document.getElementById("no-results");
 
-        const categoryCounts = {{ "全部": allRecords.length }};
+        const categoryCounts = Object.create(null);
+        categoryCounts["全部"] = allRecords.length;
         allRecords.forEach(r => {{
             const cat = r.primary_category || "未分类";
             categoryCounts[cat] = (categoryCounts[cat] || 0) + 1;
         }});
 
         let summaryHtml = `
-            <div class="summary-pill" onclick="selectCategory('全部')">
+            <div class="summary-pill" data-category="全部">
                 <span class="name">全部图片</span>
                 <span class="count">${{allRecords.length}}</span>
             </div>
@@ -1152,9 +1211,10 @@ class ReportGenerator:
         allCategories.forEach(cat => {{
             const count = categoryCounts[cat] || 0;
             if (count > 0) {{
+                const safeCategory = escapeHtml(cat);
                 summaryHtml += `
-                    <div class="summary-pill" onclick="selectCategory('${{cat}}')">
-                        <span class="name">${{cat}}</span>
+                    <div class="summary-pill" data-category="${{safeCategory}}">
+                        <span class="name">${{safeCategory}}</span>
                         <span class="count">${{count}}</span>
                     </div>
                 `;
@@ -1163,11 +1223,12 @@ class ReportGenerator:
         summaryContainer.innerHTML = summaryHtml;
 
         function renderTabs() {{
-            let tabsHtml = `<button class="tab-btn ${{currentCategory === '全部' ? 'active' : ''}}" onclick="selectCategory('全部')">全部 (${{allRecords.length}})</button>`;
+            let tabsHtml = `<button class="tab-btn ${{currentCategory === '全部' ? 'active' : ''}}" data-category="全部">全部 (${{allRecords.length}})</button>`;
             allCategories.forEach(cat => {{
                 const count = categoryCounts[cat] || 0;
                 if (count > 0) {{
-                    tabsHtml += `<button class="tab-btn ${{currentCategory === cat ? 'active' : ''}}" onclick="selectCategory('${{cat}}')">${{cat}} (${{count}})</button>`;
+                    const safeCategory = escapeHtml(cat);
+                    tabsHtml += `<button class="tab-btn ${{currentCategory === cat ? 'active' : ''}}" data-category="${{safeCategory}}">${{safeCategory}} (${{count}})</button>`;
                 }}
             }});
             tabsContainer.innerHTML = tabsHtml;
@@ -1178,6 +1239,12 @@ class ReportGenerator:
             renderTabs();
             renderGallery();
         }};
+        const handleCategoryClick = (event) => {{
+            const target = event.target instanceof Element ? event.target.closest("[data-category]") : null;
+            if (target) window.selectCategory(target.dataset.category);
+        }};
+        summaryContainer.addEventListener("click", handleCategoryClick);
+        tabsContainer.addEventListener("click", handleCategoryClick);
 
         searchBox.addEventListener("input", (e) => {{
             searchQuery = e.target.value.trim().toLowerCase();
@@ -1206,29 +1273,35 @@ class ReportGenerator:
             let cardsHtml = "";
             filtered.forEach(r => {{
                 const confPercent = Math.round(r.confidence * 100);
-                const tagsHtml = (r.predictions || []).map(p => 
-                    `<span class="tag">${{p.category}} ${{Math.round(p.confidence * 100)}}%</span>`
+                const filename = String(r.filename || "");
+                const primaryCategory = String(r.primary_category || "");
+                const relativePath = String(r.relative_path || "");
+                const shortPath = relativePath.length > 20 ? "..." + relativePath.slice(-18) : relativePath;
+                const tagsHtml = (r.predictions || []).map(p =>
+                    `<span class="tag">${{escapeHtml(p.category)}} ${{Math.round(p.confidence * 100)}}%</span>`
                 ).join("");
 
-                const personsHtml = (r.persons_present || []).map(p => 
-                    `<span class="person-tag">👤 ${{p}}</span>`
+                const personsHtml = (r.persons_present || []).map(p =>
+                    `<span class="person-tag">👤 ${{escapeHtml(p)}}</span>`
                 ).join("");
-                
-                const imgUrl = "file://" + encodeURI(r.absolute_path);
+
+                const imgUrl = typeof r.file_uri === "string" && r.file_uri.startsWith("file:")
+                    ? r.file_uri
+                    : "";
 
                 cardsHtml += `
                     <div class="card">
                         <div class="img-container">
-                            <img src="${{imgUrl}}" alt="${{r.filename}}" loading="lazy">
-                            <div class="card-badge">${{r.primary_category}} · ${{confPercent}}%</div>
+                            <img src="${{escapeHtml(imgUrl)}}" alt="${{escapeHtml(filename)}}" loading="lazy">
+                            <div class="card-badge">${{escapeHtml(primaryCategory)}} · ${{confPercent}}%</div>
                         </div>
                         <div class="card-body">
-                            <div class="card-title" title="${{r.filename}}">${{r.filename}}</div>
+                            <div class="card-title" title="${{escapeHtml(filename)}}">${{escapeHtml(filename)}}</div>
                             ${{personsHtml ? `<div class="card-tags">${{personsHtml}}</div>` : ''}}
                             <div class="card-tags">${{tagsHtml}}</div>
                             <div class="card-footer">
-                                <span>${{r.width}}×${{r.height}} · ${{r.file_size_kb}}KB</span>
-                                <span title="${{r.relative_path}}">${{r.relative_path.length > 20 ? '...' + r.relative_path.slice(-18) : r.relative_path}}</span>
+                                <span>${{escapeHtml(r.width)}}×${{escapeHtml(r.height)}} · ${{escapeHtml(r.file_size_kb)}}KB</span>
+                                <span title="${{escapeHtml(relativePath)}}">${{escapeHtml(shortPath)}}</span>
                             </div>
                         </div>
                     </div>

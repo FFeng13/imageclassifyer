@@ -40,6 +40,11 @@
 | `classification_report_person_gallery.html` | **Apple Photos 风格人物相册**（双击人物名称可改名，一键导出映射表） |
 | `.classification_state.json` | 增量处理状态（已处理图片路径记录，下次自动跳过） |
 
+
+### 隐私提醒
+
+生成的 CSV、JSON 和 HTML 报告可能包含照片文件名、人物关联、本机文件路径；人物画廊还会嵌入人脸缩略图。请在分享或上传前逐项检查并清理这些报告，尤其是人脸图像和绝对路径。
+
 ### CSV 字段说明
 
 ```
